@@ -57,6 +57,7 @@ LISCIA_CELLE = 5          # la vicinanza si misura su zone di circa 10 km
 TAU_RACCORDO = 6.0        # ore: la differenza tra RUC e modelli alla fine del RUC si spegne in ~6 ore
 AFFIDABILITA = (120.0, 250.0)     # ± m: fino a 120 alta, fino a 250 media, oltre bassa
 OMO_MOLTIPLICATORE = (0.5, 1.5)   # quanto le stazioni di fondovalle possono cambiare l'omotermia calcolata
+MARGINE_SUOLO = 40.0      # m: limite entro 40 m dal terreno del modello = "la neve arriva al suolo del modello"
 COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
 TAU_OMOTERMIA = 3.0       # ore: rinnovo dell'aria della valle
 CARTELLA_USCITE = "uscite"
@@ -153,6 +154,7 @@ def derivati(mod, t):
     zz = np.where(np.isnan(z), 0, z)
     tw = bulbo_umido_p(T, Td, pressione(zz))
     lim = f["snowfall_height"].astype(float).copy() if "snowfall_height" in f else np.full(T.shape, np.nan)
+    nativo = lim.copy()
     if mod["modello"]["id"] == "arome" and "temperature_850hPa" in f:
         livelli = []
         for p in D.LIVELLI_AROME:
@@ -174,7 +176,13 @@ def derivati(mod, t):
         lim[neve] = np.minimum(lim[neve], zz[neve])
         lim[pioggia] = np.maximum(lim[pioggia], zz[pioggia])
     p = f.get("precipitation")
-    out = {"t": T, "tw": tw, "lim": lim, "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
+    # limite "appoggiato" al terreno del modello: il modello dice solo che la neve arriva fino al suo suolo
+    # (il RUC in quel caso da' la quota del suo terreno; altrove si ricade sulla stima da 2 m). Valori
+    # nativi ben sotto il terreno (ICON-D2, C-LAEF li estrapolano) restano validi.
+    sotto_affidabile = np.isfinite(nativo) & (nativo < zz - MARGINE_SUOLO)
+    appoggiato = (lim < zz + MARGINE_SUOLO) & ~sotto_affidabile
+    out = {"t": T, "tw": tw, "lim": lim, "appoggiato": appoggiato.astype(np.float32),
+           "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
     for p in LIVELLI_PROFILO:
         kt, kr, kz = f"temperature_{p}hPa", f"relative_humidity_{p}hPa", f"geopotential_height_{p}hPa"
         if kt in f and kr in f and kz in f:
@@ -563,6 +571,7 @@ def _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     interp = Interpolatore(mod["lat"], mod["lon"], mod["hsurf"])
     ig, wg = interp.verso(LAT.ravel(), LON.ravel())
     campi = {"lim": np.full((len(ore),) + LAT.shape, np.nan, np.float32),
+             "appoggiato": np.zeros((len(ore),) + LAT.shape, np.float32),
              "prec": np.full((len(ore),) + LAT.shape, np.nan, np.float32)}
     nativi = {}
     for h, t in enumerate(ore):
@@ -572,6 +581,7 @@ def _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
         nativi[t] = d
         d["t2"], d["tw2"] = d["t"], d["tw"]
         campi["lim"][h] = interp.applica(d["lim"], ig, wg).reshape(LAT.shape)
+        campi["appoggiato"][h] = interp.applica(d["appoggiato"], ig, wg).reshape(LAT.shape)
         campi["prec"][h] = interp.applica(d["prec"], ig, wg).reshape(LAT.shape)
         for k in VENTI + (CAMPI_PROFILO if any(x.startswith("pt_") for x in d) else []):
             if k in d:
@@ -589,6 +599,42 @@ def _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     if any(k.startswith("pt_") for k in campi):
         campi["hs"] = interp.applica(np.nan_to_num(mod["hsurf"]), ig, wg).reshape(LAT.shape)
     per_modello[m["id"]] = {"mod": mod, "interp": interp, "campi": campi, "nativi": nativi}
+
+
+def stima_sotto_suolo(modelli, per_modello):
+    """Dove il limite di un modello e' appoggiato al suo terreno (la neve arriva al suolo del modello, che
+    nelle valli e' piu' alto del fondovalle vero e sulle cime piu' basso) il limite vero sta piu' in basso:
+    si stima dalle zone vicine dove il limite e' sopra il terreno (circa 10 km, poi 30, poi 80), senza mai
+    superare il valore del modello. Senza questo il limite segue le montagne: alto sui passi, basso nelle valli."""
+    righe = []
+    for m in modelli:
+        c = per_modello[m["id"]]["campi"]
+        if "appoggiato" not in c:
+            continue
+        L, A = c["lim"], c["appoggiato"]
+        abbassati, cambi = 0, []
+        for h in range(L.shape[0]):
+            ok = np.isfinite(L[h])
+            app = ok & (A[h] > 0.5)
+            if not app.any():
+                continue
+            validi = np.where(ok & ~app, L[h], np.nan)
+            stima = np.full(L[h].shape, np.nan)
+            if np.isfinite(validi).sum() >= 10:
+                for sigma in (5, 13, 35):
+                    s_ = _liscia(validi, sigma)
+                    stima = np.where(np.isfinite(stima), stima, s_)
+                    if np.isfinite(stima[app]).all():
+                        break
+            nuovo = np.where(app & np.isfinite(stima), np.minimum(L[h], stima), L[h])
+            d = (L[h] - nuovo)[app]
+            abbassati += int((d > 1).sum())
+            cambi.extend(d[d > 1].tolist())
+            L[h] = nuovo
+        if abbassati:
+            righe.append(f"{m['nome']} {np.mean(A > 0.5):.0%} delle celle-ora, in media -{np.mean(cambi):.0f} m")
+    if righe:
+        print("  limite appoggiato al terreno del modello, stimato dalle zone vicine: " + "; ".join(righe))
 
 
 def _con_tetto(w, ok, tetto):
@@ -647,6 +693,8 @@ def esegui(cartella=".", apri=True):
     modelli.sort(key=lambda m: D.MODELLI.index(m))
     if not modelli:
         raise RuntimeError("nessun modello disponibile")
+
+    stima_sotto_suolo(modelli, per_modello)
 
     # 3. stazioni
     print("\n3) Stazioni")
