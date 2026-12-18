@@ -204,8 +204,10 @@
   function etichette() {
     var o = D.ore[+slider.value];
     $("ora").textContent = o.testo;
-    $("ora-nota").textContent = (o.nota || "") + (dopoRuc(+slider.value) ? " · dopo la fine del RUC: modelli più vicini al RUC" : "");
-    if (RUC) $("txt-loc").textContent = dopoRuc(+slider.value) ? "Limite (modelli più vicini al RUC, corretto)" : "Limite (" + BASE.nome + " corretto)";
+    var dp = BASE.dopo && BASE.dopo.pesi ? Object.keys(BASE.dopo.pesi).filter(function (k) { return BASE.dopo.pesi[k] >= 5; })
+      .map(function (k) { return k + " " + BASE.dopo.pesi[k] + "%"; }).join(", ") : "";
+    $("ora-nota").textContent = (o.nota || "") + (dopoRuc(+slider.value) ? " · dopo la fine del RUC: " + (dp ? dp + " (media sull'area)" : "modelli più vicini al RUC") : " · " + (RUC ? BASE.nome : "miscela dei modelli"));
+    if (RUC) $("txt-loc").textContent = dopoRuc(+slider.value) ? "Limite (dopo la fine del RUC: " + (dp || "modelli più vicini al RUC") + ", corretto)" : "Limite (" + BASE.nome + " corretto)";
   }
   function aggiornaLocalita() {
     var h = +slider.value;
@@ -289,6 +291,13 @@
   // riquadro informativo nel punto cliccato
   var punto = null, segno = null;
   function m(x) { return x === x && x !== null && x !== undefined ? Math.round(x / 10) * 10 + " m" : "–"; }
+  // modelli in uso in un punto, dal piu' pesante: "ICON-D2 52%, ICON-2I 23%, ..."
+  function inUso(v) {
+    var l = D.modelli.map(function (mm) { return [mm.nome, v.pesi ? v.pesi[mm.id] : undefined]; })
+      .filter(function (x) { return x[1] !== undefined && x[1] !== 255 && x[1] >= 5; })
+      .sort(function (a, b) { return b[1] - a[1]; });
+    return l.length ? l.map(function (x) { return x[0] + " " + x[1] + "%"; }).join(", ") : "modelli più vicini al RUC";
+  }
   function aggiornaInfo() {
     if (!punto) return;
     var v = neve.valori(punto.lat, punto.lng), zt = neve.quotaTerreno(punto.lat, punto.lng), fonte = neve.fonte();
@@ -297,7 +306,7 @@
     var h = "<table>";
     h += "<tr><td>Quota del terreno</td><td>" + m(zt) + "</td></tr>";
     var nomeFonte = fonte === "misto" && RUC && !(v.limiti[BASE.id] === v.limiti[BASE.id])
-      ? "dopo la fine del RUC: modelli più vicini al RUC, con stazioni e omotermia"
+      ? "dopo la fine del RUC: " + inUso(v) + ", con stazioni e omotermia"
       : sel.options[sel.selectedIndex].text.split(" (")[0];
     h += "<tr><td><b>Limite neve</b> (" + nomeFonte + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
     if (zt === zt && Lf === Lf) h += "<tr><td colspan=2>" + (zt >= Lf ? "neve al suolo: terreno " + m(zt - Lf) + " sopra il limite" : "pioggia al suolo: limite " + m(Lf - zt) + " sopra il terreno") + "</td></tr>";
