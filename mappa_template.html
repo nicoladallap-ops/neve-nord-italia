@@ -199,10 +199,13 @@
   var slider = $("slider");
   slider.max = D.ore.length - 1;
   slider.value = D.indice_adesso || 0;
+  var FINE_RUC = RUC && BASE.fine ? D.ore.findIndex(function (o) { return o.testo === BASE.fine; }) : -1;
+  function dopoRuc(h) { return FINE_RUC >= 0 && h > FINE_RUC; }
   function etichette() {
     var o = D.ore[+slider.value];
     $("ora").textContent = o.testo;
-    $("ora-nota").textContent = o.nota || "";
+    $("ora-nota").textContent = (o.nota || "") + (dopoRuc(+slider.value) ? " · dopo la fine del RUC: modelli più vicini al RUC" : "");
+    if (RUC) $("txt-loc").textContent = dopoRuc(+slider.value) ? "Limite (modelli più vicini al RUC, corretto)" : "Limite (" + BASE.nome + " corretto)";
   }
   function aggiornaLocalita() {
     var h = +slider.value;
@@ -293,7 +296,10 @@
     var Lf = L0;
     var h = "<table>";
     h += "<tr><td>Quota del terreno</td><td>" + m(zt) + "</td></tr>";
-    h += "<tr><td><b>Limite neve</b> (" + (sel.options[sel.selectedIndex].text.split(" (")[0]) + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
+    var nomeFonte = fonte === "misto" && RUC && !(v.limiti[BASE.id] === v.limiti[BASE.id])
+      ? "dopo la fine del RUC: modelli più vicini al RUC, con stazioni e omotermia"
+      : sel.options[sel.selectedIndex].text.split(" (")[0];
+    h += "<tr><td><b>Limite neve</b> (" + nomeFonte + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
     if (zt === zt && Lf === Lf) h += "<tr><td colspan=2>" + (zt >= Lf ? "neve al suolo: terreno " + m(zt - Lf) + " sopra il limite" : "pioggia al suolo: limite " + m(Lf - zt) + " sopra il terreno") + "</td></tr>";
     if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;di cui omotermia</td><td>−" + m(v.omo) + "</td></tr>";
     var fz = neve.fenomenoPunto(punto.lat, punto.lng);
