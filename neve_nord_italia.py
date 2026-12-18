@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 import nni_dati as D
+import nni_vento as V
 
 # ------------------------------------------------------------------ impostazioni
 ORE_INDIETRO = 6          # ore passate confrontate con le stazioni (e mostrate sulla mappa)
@@ -40,6 +41,9 @@ CORREZIONE_MAX = 300.0    # correzione massima del limite di un modello con le s
 COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
 TAU_OMOTERMIA = 3.0       # ore: rinnovo dell'aria della valle
 CARTELLA_USCITE = "uscite"
+# neve fresca: fascia di transizione attorno al limite (m), rapporto neve/acqua in cm per mm (da neve
+# bagnata 7:1 al limite fino a 13:1 mille metri sopra), perdita per fusione al suolo vicino al limite
+NEVE = {"banda": 100, "slr0": 0.7, "slr1": 1.3, "d_slr": 1000, "eff0": 0.3, "d_eff": 300}
 
 LOCALITA = [   # nome, lat, lon, quota
     ("Verona", 45.438, 10.993, 59), ("Vicenza", 45.548, 11.546, 39), ("Schio", 45.713, 11.358, 200),
@@ -51,6 +55,7 @@ LOCALITA = [   # nome, lat, lon, quota
     ("Brunico", 46.796, 11.938, 835), ("Vipiteno", 46.894, 11.430, 948), ("Silandro", 46.628, 10.770, 720),
 ]
 
+VENTI = ["u10m", "v10m", "u850hPa", "v850hPa", "u700hPa", "v700hPa"]
 LAT_C, LON_C = 45.95, 11.75
 KM_X, KM_Y = 111.32 * np.cos(np.radians(LAT_C)), 111.32
 
@@ -138,7 +143,37 @@ def derivati(mod, t):
     manca = np.isnan(lim)
     lim[manca] = limite_da_superficie(tw[manca], zz[manca])
     p = f.get("precipitation")
-    return {"t": T, "tw": tw, "lim": lim, "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
+    out = {"t": T, "tw": tw, "lim": lim, "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
+    for liv in ("10m", "850hPa", "700hPa"):
+        if f"wind_u_component_{liv}" in f and f"wind_v_component_{liv}" in f:
+            out[f"u{liv}"], out[f"v{liv}"] = f[f"wind_u_component_{liv}"].astype(float), f[f"wind_v_component_{liv}"].astype(float)
+        elif f"wind_speed_{liv}" in f and f"wind_direction_{liv}" in f:
+            vel = f[f"wind_speed_{liv}"].astype(float)                 # nei file di Open-Meteo: m/s
+            dirr = np.radians(f[f"wind_direction_{liv}"].astype(float))
+            out[f"u{liv}"], out[f"v{liv}"] = -vel * np.sin(dirr), -vel * np.cos(dirr)
+    return out
+
+
+def neve_ora(d, P, N=NEVE):
+    """cm di neve fresca in un'ora: d = terreno - limite (m), P = precipitazione (mm). Uguale a neve_layer.js."""
+    d, P = np.asarray(d, float), np.nan_to_num(np.asarray(P, float))
+    fs = np.clip((d + N["banda"]) / (2 * N["banda"]), 0, 1)
+    dd = np.maximum(d, 0)
+    slr = N["slr0"] + (N["slr1"] - N["slr0"]) * np.minimum(1, dd / N["d_slr"])
+    e = N["eff0"] + (1 - N["eff0"]) * np.minimum(1, dd / N["d_eff"])
+    v = P * fs * slr * e
+    return np.where((P >= 0.05) & (d > -N["banda"]) & np.isfinite(d), v, 0.0)
+
+
+def cm_cumulati(limite, prec, quota, adesso, fattore=None):
+    """Per ogni ora s: cm di neve fresca tra adesso e s (come nella mappa). fattore: effetto del
+    vento ora per ora (precipitazione x accumulo), 1 se assente."""
+    per_ora = neve_ora(quota - limite, prec) * (1.0 if fattore is None else np.asarray(fattore))
+    out = np.zeros(len(per_ora))
+    for s_ in range(len(per_ora)):
+        a, b = min(adesso, s_), max(adesso, s_)
+        out[s_] = per_ora[a + 1:b + 1].sum()
+    return out
 
 
 # ------------------------------------------------------------------ interpolazioni
@@ -244,13 +279,16 @@ def fattore_valle(ter, limite):
     return np.clip(F, 1.0, 4.0), H
 
 
-def omotermia(ter, limiti, prec, dt_ore=1.0):
+def omotermia(ter, limiti, prec, coeff=None, dt_ore=1.0):
     """Abbassamento ulteriore del limite (m) per l'effetto volume nelle valli, ora per ora.
     Raffreddamento da fusione: L_f * P / (rho * cp * H); nelle valli e' F volte piu' forte, perche'
     la neve di tutta l'area fonde in un volume d'aria minore. Si aggiunge la parte (F - 1) che i
-    modelli non vedono, con un rinnovo dell'aria di qualche ora."""
+    modelli non vedono, con un rinnovo dell'aria di qualche ora. coeff: numero oppure campo
+    [ora, y, x] (taratura con le stazioni di fondovalle)."""
     if ter is None:
         return np.zeros_like(limiti)
+    if coeff is None:
+        coeff = COEFF_OMOTERMIA
     k = 334000.0 / (1.2 * 1005.0)            # K*m per mm di precipitazione fusa
     out = np.zeros_like(limiti)
     deficit = np.zeros(limiti.shape[1:])
@@ -258,11 +296,69 @@ def omotermia(ter, limiti, prec, dt_ore=1.0):
         L = np.nan_to_num(limiti[h], nan=-999)
         F, H = fattore_valle(ter, L)
         P = np.nan_to_num(prec[h])
+        c = coeff[h] if np.ndim(coeff) == 3 else coeff
         attivo = (H > 50) & (P > 0.1)
-        raffr = np.where(attivo, COEFF_OMOTERMIA * (F - 1) * k * P / np.maximum(H, 200.0), 0.0)
+        raffr = np.where(attivo, c * (F - 1) * k * P / np.maximum(H, 200.0), 0.0)
         deficit = deficit * np.exp(-dt_ore / TAU_OMOTERMIA) + raffr * dt_ore
         out[h] = np.where(np.isnan(limiti[h]), np.nan, np.minimum(np.maximum(H, 0), deficit / GAMMA_TW))
     return out
+
+
+def campiona(campo, lat, lon):
+    """Valori di un campo [ora, y, x] della griglia comune nei punti (lat, lon): [ora, punto]."""
+    g = D.GRIGLIA
+    x = np.clip((np.asarray(lon) - g["lon0"]) / g["dlon"], 0, g["nx"] - 1.001)
+    y = np.clip((g["lat_n"] - np.asarray(lat)) / g["dlat"], 0, g["ny"] - 1.001)
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = x - x0, y - y0
+    c = campo
+    return (c[:, y0, x0] * (1 - fx) * (1 - fy) + c[:, y0, x0 + 1] * fx * (1 - fy) +
+            c[:, y0 + 1, x0] * (1 - fx) * fy + c[:, y0 + 1, x0 + 1] * fx * fy)
+
+
+def taratura_omotermia(ter, ore, t0, misto, prec, stazioni, libera, tpi, A, ore_oss, xy_c):
+    """Le stazioni di fondovalle, mentre precipita, misurano l'omotermia: si confronta quanto sono
+    piu' fredde del limite miscelato (senza omotermia) con quanto prevede il calcolo, e si ricava
+    zona per zona un moltiplicatore del coefficiente (1 = come previsto, 0 = nessun effetto)."""
+    nore = len(ore)
+    shape = (nore,) + misto.shape[1:]
+    base = np.full(shape, COEFF_OMOTERMIA, np.float32)
+    info = {"confronti": 0, "stazioni": [], "moltiplicatore": None}
+    if ter is None or not len(stazioni):
+        return base, info
+    omo0 = omotermia(ter, misto, prec)
+    lat = np.array([s["lat"] for s in stazioni]); lon = np.array([s["lon"] for s in stazioni])
+    z = np.array([s["quota"] for s in stazioni], float)
+    fondo = (~libera) & (tpi < 0)
+    Ls, Ps, Os = campiona(misto, lat, lon), campiona(prec, lat, lon), campiona(omo0, lat, lon)
+    sxy, sxx = np.zeros(len(stazioni)), np.zeros(len(stazioni))
+    for h, t in enumerate(ore):
+        if t > t0 or t not in ore_oss:
+            continue
+        k = ore_oss.index(t)
+        tw = np.where(np.isfinite(A["TW"][k]), A["TW"][k], A["T"][k] - 0.3)   # in precipitazione l'aria e' quasi satura
+        ok = fondo & np.isfinite(tw) & np.isfinite(Ls[h]) & (Ps[h] >= 1.0) & (z < Ls[h])
+        atteso = TW_NEVE + GAMMA_TW * (Ls[h] - z)
+        e_oss = tw - atteso                                         # negativo: piu' freddo del previsto
+        e_prev = -GAMMA_TW * np.minimum(np.nan_to_num(Os[h]), np.maximum(Ls[h] - z, 0))
+        sxy += np.where(ok, e_oss * e_prev, 0)
+        sxx += np.where(ok, e_prev ** 2, 0)
+        info["confronti"] += int(ok.sum())
+    usate = sxx > 0.01
+    info["stazioni"] = [j for j in np.where(usate | (fondo & (sxx > 0)))[0]]
+    if not usate.any():
+        return base, info
+    xy_s = km(lat[usate], lon[usate])
+    d2 = ((xy_c[:, None, :] - xy_s[None, :, :]) ** 2).sum(-1)
+    K = np.exp(-d2 / RAGGIO_PESI_KM ** 2)
+    prior = 2.0                                                     # come 2 ore con 1 °C di effetto previsto e confermato
+    m = (K @ sxy[usate] + prior) / (K @ sxx[usate] + prior)
+    m = np.clip(m, 0.0, 2.0).reshape(misto.shape[1:])
+    info["moltiplicatore"] = float(np.clip(sxy[usate].sum() / sxx[usate].sum(), 0, 2))
+    for h, t in enumerate(ore):
+        a = 1.0 if t <= t0 else np.exp(-(t - t0).total_seconds() / 3600 / TAU_PESI)
+        base[h] = COEFF_OMOTERMIA * (1 + (m - 1) * a)
+    return base, info
 
 
 # ------------------------------------------------------------------ stazioni di libera atmosfera
@@ -397,6 +493,9 @@ def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
         nativi[t] = d
         campi["lim"][h] = interp.applica(d["lim"], ig, wg).reshape(LAT.shape)
         campi["prec"][h] = interp.applica(d["prec"], ig, wg).reshape(LAT.shape)
+        for k in VENTI:
+            if k in d:
+                campi.setdefault(k, np.full((len(ore),) + LAT.shape, np.nan, np.float32))[h] = interp.applica(d[k], ig, wg).reshape(LAT.shape)
     mb = f", {mod['mb']:.1f} MB" if mod.get("mb") else ""
     print(f"  {m['nome']:13s} corsa {ora_testo(mod['corsa'])}, {len(nativi)} ore{mb}, {time.time() - t1:.0f} s")
     modelli.append(m)
@@ -515,19 +614,42 @@ def esegui(cartella=".", apri=True):
         e = "-" if r["rmse"] is None else f"{r['rmse']:.1f} °C"
         print(f"  {r['nome']:13s} {r['corsa']:16s} {b:>13s} {e:>14s} {r['peso']:>4d}%")
 
-    # 6. omotermia
+    # 6. omotermia, tarata con le stazioni di fondovalle, e limite finale
     print("\n6) Omotermia nelle valli")
-    omo = omotermia(ter, misto, prec_m)
+    coeff, info_omo = taratura_omotermia(ter, ore, t0, misto, prec_m, stazioni, libera, tpi, A, ore_oss, xy_c)
+    omo = omotermia(ter, misto, prec_m, coeff)
+    misto_senza_omo = misto
+    misto = np.where(np.isfinite(misto), misto - np.nan_to_num(omo), np.nan).astype(np.float32)
     if ter is not None:
+        if info_omo["moltiplicatore"] is None:
+            print(f"  nessuna stazione di fondovalle sotto precipitazione nelle ultime ore: coefficiente {COEFF_OMOTERMIA}")
+        else:
+            print(f"  {info_omo['confronti']} confronti con {len(info_omo['stazioni'])} stazioni di fondovalle sotto precipitazione:"
+                  f" effetto osservato = {info_omo['moltiplicatore']:.1f} volte quello calcolato")
         print(f"  abbassamento massimo nella finestra: {np.nanmax(omo):.0f} m")
+    omo_staz = set(int(j) for j in info_omo["stazioni"])
 
-    # 7. tabella delle localita'
-    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter)
+    # 7. vento: stau, sottovento, riparo
+    print("\n7) Vento: stau, sottovento e riparo")
+    vento = effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m, stazioni, A, ore_oss, ore_ver)
+    if vento is not None:
+        fp_all = np.concatenate([f.ravel() for f in vento["fp"]])
+        print(f"  precipitazione corretta dal vento: dal {100 * (np.percentile(fp_all, 5) - 1):+.0f}% al {100 * (np.percentile(fp_all, 95) - 1):+.0f}% (5-95% dei punti)")
+        vv = vento["verifica"]
+        if vv["n"]:
+            print(f"  pluviometri, {vv['n']} confronti orari: osservati {vv['oss']:.0f} mm, modelli {vv['base']:.0f} mm, "
+                  f"con il vento {vv['corr']:.0f} mm; errore medio {vv['mae_base'] / vv['n']:.2f} -> {vv['mae_corr'] / vv['n']:.2f} mm/h")
+            salva_verifica_pluviometri(vv, t0)
+        else:
+            print("  pluviometri: nessuna ora con precipitazione da confrontare")
 
-    # 8. esportazione
-    print("\n7) Mappa")
+    # 8. tabella delle localita'
+    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento)
+
+    # 9. esportazione
+    print("\n8) Mappa")
     dati = esporta(ore, t0, modelli, per_modello, misto, omo, prec_m, spread, migliore, pesi_ora, stazioni, libera,
-                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe)
+                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento)
     html = scrivi_html(dati)
     print(f"  {html}  ({os.path.getsize(html) / 1e6:.1f} MB)   tempo totale {time.time() - t_inizio:.0f} s")
     D.pulisci_cache()
@@ -537,11 +659,108 @@ def esegui(cartella=".", apri=True):
             webbrowser.open("file://" + os.path.abspath(html))
         except Exception:
             pass
-    return {"ore": ore, "t0": t0, "misto": misto, "omo": omo, "prec": prec_m, "spread": spread, "tabella": tabella,
+    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "tabella": tabella,
             "stazioni": stazioni, "libera": libera, "localita": righe, "html": html}
 
 
-def tabella_localita(ore, t0, misto, omo, prec, ter):
+def effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m, stazioni, A, ore_oss, ore_ver):
+    """Venti miscelati alle varie quote, fattori di stau/sottovento e di riparo per blocchi di 6 ore,
+    verifica con i pluviometri. Restituisce None senza terreno."""
+    if ter is None:
+        return None
+    nore = len(ore)
+    # venti miscelati sulla griglia comune (media dei modelli che li hanno)
+    venti = {}
+    for k in VENTI:
+        pile = [per_modello[m["id"]]["campi"][k] for m in modelli if k in per_modello[m["id"]]["campi"]]
+        if pile:
+            with np.errstate(all="ignore"):
+                venti[k] = np.nanmean(np.stack(pile), axis=0)
+    if "u10m" not in venti:
+        print("  nessun modello con il vento: effetti del vento non calcolati")
+        return None
+    g = V.griglia(ter)
+    sx = V.indice_riparo(ter, D.CARTELLA_DEM)
+    LON6, LAT6 = np.meshgrid(g["lon"], g["lat"])
+    # vento a 10 m sulla griglia di 650 m: dal modello a 1 km (ICON-CH1) se c'e'
+    fine = None
+    if "icon_ch1" in per_modello and per_modello["icon_ch1"]["nativi"]:
+        pm = per_modello["icon_ch1"]
+        i6, w6 = pm["interp"].verso(LAT6.ravel(), LON6.ravel(), k=4, max_km=3.0)
+        fine = (pm, i6, w6)
+    blocchi, idx_blocco = [], np.zeros(nore, int)
+    for b0 in range(0, nore, V.ORE_BLOCCO):
+        hh = list(range(b0, min(nore, b0 + V.ORE_BLOCCO)))
+        idx_blocco[hh] = len(blocchi)
+        with np.errstate(all="ignore"):
+            P = np.nanmean(prec_m[hh], axis=0)
+        P6 = campiona(np.nan_to_num(P)[None], LAT6.ravel(), LON6.ravel())[0].reshape(LAT6.shape)
+        uu, vv = [], []
+        for h in hh:
+            t = ore[h]
+            if fine and t in fine[0]["nativi"] and "u10m" in fine[0]["nativi"][t]:
+                d = fine[0]["nativi"][t]
+                uu.append(fine[0]["interp"].applica(d["u10m"], fine[1], fine[2]))
+                vv.append(fine[0]["interp"].applica(d["v10m"], fine[1], fine[2]))
+            else:
+                uu.append(campiona(np.nan_to_num(venti["u10m"][h])[None], LAT6.ravel(), LON6.ravel())[0])
+                vv.append(campiona(np.nan_to_num(venti["v10m"][h])[None], LAT6.ravel(), LON6.ravel())[0])
+        with np.errstate(all="ignore"):
+            u10 = np.nan_to_num(np.nanmean(uu, axis=0)).reshape(LAT6.shape)
+            v10 = np.nan_to_num(np.nanmean(vv, axis=0)).reshape(LAT6.shape)
+        # vento in quota uniforme per il blocco: media 850-700 hPa pesata dove precipita
+        Uq = Vq = 0.0
+        if "u850hPa" in venti or "u700hPa" in venti:
+            lv = [x for x in ("850hPa", "700hPa") if f"u{x}" in venti]
+            with np.errstate(all="ignore"):
+                uq = np.nanmean([np.nanmean(venti[f"u{x}"][hh], axis=0) for x in lv], axis=0)
+                vq = np.nanmean([np.nanmean(venti[f"v{x}"][hh], axis=0) for x in lv], axis=0)
+            pw = np.where(np.isfinite(P) & np.isfinite(uq), np.clip(np.nan_to_num(P), 0.05, None), 0)
+            if pw.sum() > 0:
+                Uq, Vq = float((np.nan_to_num(uq) * pw).sum() / pw.sum()), float((np.nan_to_num(vq) * pw).sum() / pw.sum())
+        blocchi.append({"P": P6, "u10": u10, "v10": v10, "U": Uq, "V": Vq, "Uq": Uq, "Vq": Vq, "ore": hh})
+    fp, fa = V.fattori(g, sx, blocchi)
+    # verifica con i pluviometri (ore passate)
+    ver = {"n": 0, "oss": 0.0, "base": 0.0, "corr": 0.0, "mae_base": 0.0, "mae_corr": 0.0, "sxy": 0.0, "sxx": 0.0}
+    if len(stazioni):
+        lat_s = np.array([s_["lat"] for s_ in stazioni]); lon_s = np.array([s_["lon"] for s_ in stazioni])
+        Pb = campiona(np.nan_to_num(prec_m), lat_s, lon_s)
+        for h, t in enumerate(ore):
+            if t not in ore_ver:
+                continue
+            oss = A["P"][ore_oss.index(t)]
+            f = V.campiona_650(g, fp[idx_blocco[h]], lat_s, lon_s)
+            ok = np.isfinite(oss) & ((oss > 0) | (Pb[h] > 0.1))
+            base, corr = Pb[h][ok], (Pb[h] * f)[ok]
+            o = oss[ok]
+            ver["n"] += int(ok.sum()); ver["oss"] += float(o.sum()); ver["base"] += float(base.sum()); ver["corr"] += float(corr.sum())
+            ver["mae_base"] += float(np.abs(o - base).sum()); ver["mae_corr"] += float(np.abs(o - corr).sum())
+            ver["sxy"] += float(((o - base) * (corr - base)).sum()); ver["sxx"] += float(((corr - base) ** 2).sum())
+    return {"g": g, "fp": fp, "fa": fa, "idx_blocco": idx_blocco, "venti": venti, "blocchi": blocchi, "verifica": ver}
+
+
+def fattore_vento_punto(vento, lat, lon, nore):
+    """Effetto del vento sulla neve fresca in un punto, ora per ora (precipitazione x accumulo)."""
+    if vento is None:
+        return None
+    f = [float(V.campiona_650(vento["g"], vento["fp"][b] * vento["fa"][b], lat, lon)) for b in range(len(vento["fp"]))]
+    return np.array([f[vento["idx_blocco"][h]] for h in range(nore)])
+
+
+def salva_verifica_pluviometri(ver, t0):
+    """Una riga per esecuzione in stazioni/verifica_pluviometri.csv: servira' a tarare A_BASSI."""
+    nome = os.path.join(D.CARTELLA_STAZIONI, "verifica_pluviometri.csv")
+    nuovo = not os.path.exists(nome)
+    os.makedirs(D.CARTELLA_STAZIONI, exist_ok=True)
+    with open(nome, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=";")
+        if nuovo:
+            w.writerow(["ora_utc", "confronti", "oss_mm", "modelli_mm", "corretta_mm", "err_modelli", "err_corretta", "sxy", "sxx"])
+        w.writerow([t0.strftime("%Y-%m-%dT%H:%MZ"), ver["n"], f"{ver['oss']:.1f}", f"{ver['base']:.1f}", f"{ver['corr']:.1f}",
+                    f"{ver['mae_base']:.1f}", f"{ver['mae_corr']:.1f}", f"{ver['sxy']:.2f}", f"{ver['sxx']:.2f}"])
+
+
+def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None):
     g = D.GRIGLIA
     righe = []
     for nome, la, lo, q in LOCALITA:
@@ -556,12 +775,14 @@ def tabella_localita(ore, t0, misto, omo, prec, ter):
             w = np.array([(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy])[:, None]
             ok = np.isfinite(v)
             return np.where(ok.any(0), (np.nan_to_num(v) * w * ok).sum(0) / np.maximum((w * ok).sum(0), 1e-9), np.nan)
-        righe.append({"nome": nome, "lat": la, "lon": lo, "quota": q, "limite": val(misto), "omo": val(omo), "prec": val(prec)})
+        Lq, Pq = val(misto), val(prec)
+        righe.append({"nome": nome, "lat": la, "lon": lo, "quota": q, "limite": Lq, "omo": val(omo), "prec": Pq,
+                      "cm": cm_cumulati(Lq, Pq, q, ore.index(t0), fattore_vento_punto(vento, la, lo, len(ore)))})
     return righe
 
 
 def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, pesi_ora, stazioni, libera, residuo, A,
-            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe):
+            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None):
     g = D.GRIGLIA
     campi_lim = {"misto": b64(codifica(misto, 20))}
     for m in modelli:
@@ -601,6 +822,7 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
         "dem": dem_per_mappa(ter),
         "stazioni": [{"rete": s_["rete"], "codice": s_["codice"], "nome": s_["nome"], "lat": round(s_["lat"], 5),
                       "lon": round(s_["lon"], 5), "quota": int(round(s_["quota"])), "libera": bool(libera[j]),
+                      "fondovalle": j in omo_staz,
                       "residuo": None if not np.isfinite(residuo[j]) else round(float(residuo[j]), 2)}
                      for j, s_ in enumerate(stazioni)],
         "oss": oss,
@@ -614,8 +836,10 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                    "Provincia di Bolzano (CC0), ARPAV (CC BY 4.0). Terreno: Copernicus DEM, tasselli Terrarium (AWS). "
                    "Elaborazione sperimentale, non un servizio ufficiale.",
         "localita": [{"nome": r["nome"], "lat": r["lat"], "lon": r["lon"], "quota": r["quota"],
-                      "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"])} for r in righe],
-        "parametri": {"tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM},
+                      "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"])} for r in righe],
+        "oro": esporta_oro(vento),
+        "vento": esporta_venti(vento, len(ore)),
+        "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM},
     }
     os.makedirs(CARTELLA_USCITE, exist_ok=True)
     with open(os.path.join(CARTELLA_USCITE, "neve_dati.json"), "w", encoding="utf-8") as f:
@@ -625,6 +849,38 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
     with open(arch, "w", encoding="utf-8") as f:
         json.dump(dati, f, ensure_ascii=False, separators=(",", ":"))
     return dati
+
+
+def esporta_oro(vento):
+    if vento is None:
+        return None
+    g = vento["g"]
+    def u8(f):
+        return b64(np.clip(np.round(f * 100), 0, 254).astype(np.uint8))
+    return {"griglia": {"lon0": float(g["lon"][0]), "lat_n": float(g["lat"][0]), "dlon": float(g["lon"][1] - g["lon"][0]),
+                        "dlat": float(g["lat"][0] - g["lat"][1]), "nx": int(g["nx"]), "ny": int(g["ny"])},
+            "ore_blocco": V.ORE_BLOCCO, "fp": [u8(f) for f in vento["fp"]], "fa": [u8(f) for f in vento["fa"]]}
+
+
+def esporta_venti(vento, nore, passo=4):
+    """Venti miscelati per le frecce: griglia comune ogni 4 celle (circa 9 km), m/s interi."""
+    if vento is None:
+        return None
+    g = D.GRIGLIA
+    out = {"griglia": {"lon0": g["lon0"], "lat_n": g["lat_n"], "dlon": g["dlon"] * passo, "dlat": g["dlat"] * passo,
+                       "nx": len(range(0, g["nx"], passo)), "ny": len(range(0, g["ny"], passo))}, "livelli": []}
+    nomi = {"10m": "10 m dal suolo", "850hPa": "850 hPa (circa 1500 m)", "700hPa": "700 hPa (circa 3000 m)"}
+    for liv in ("10m", "850hPa", "700hPa"):
+        if f"u{liv}" not in vento["venti"]:
+            continue
+        def i8(a):
+            a = a[:, ::passo, ::passo]
+            o = np.full(a.shape, -128, np.int8)
+            ok = np.isfinite(a)
+            o[ok] = np.clip(np.round(a[ok]), -127, 127).astype(np.int8)
+            return b64(o)
+        out["livelli"].append({"id": liv, "nome": nomi[liv], "u": i8(vento["venti"][f"u{liv}"]), "v": i8(vento["venti"][f"v{liv}"])})
+    return out
 
 
 def scrivi_html(dati, nome=None):

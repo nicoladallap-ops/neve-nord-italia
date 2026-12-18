@@ -42,14 +42,17 @@ MODELLI = [
      "colore": "#E69F00", "risoluzione": "2,2 km"},
     {"id": "icon_ch1", "nome": "ICON-CH1", "fonte": "om", "om": "meteoswiss_icon_ch1", "colore": "#CC79A7",
      "risoluzione": "1 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
-                                          "snowfall_height", "freezing_level_height"]},
+                                          "snowfall_height", "freezing_level_height",
+                                          "wind_u_component_10m", "wind_v_component_10m"]},
     {"id": "icon_2i", "nome": "ICON-2I", "fonte": "om", "om": "italia_meteo_arpae_icon_2i", "colore": "#009E73",
      "risoluzione": "2,2 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
-                                            "snowfall_water_equivalent", "snowfall_height", "freezing_level_height"]},
+                                            "snowfall_water_equivalent", "snowfall_height", "freezing_level_height"] +
+     [f"wind_{p}_{l}" for p in ("speed", "direction") for l in ("10m", "850hPa", "700hPa")]},
     {"id": "arome", "nome": "AROME 2,5 km", "fonte": "om", "om": "meteofrance_arome_france0025", "colore": "#0072B2",
      "risoluzione": "2,5 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
                                             "snowfall_water_equivalent"] +
-     [f"{p}_{l}hPa" for p in ("temperature", "relative_humidity", "geopotential_height") for l in LIVELLI_AROME]},
+     [f"{p}_{l}hPa" for p in ("temperature", "relative_humidity", "geopotential_height") for l in LIVELLI_AROME] +
+     [f"wind_{c}_component_{l}" for c in ("u", "v") for l in ("10m", "850hPa", "700hPa")]},
     {"id": "claef", "nome": "C-LAEF", "fonte": "om", "om": "geosphere_claef_austria", "colore": "#56B4E9",
      "risoluzione": "2,5 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
                                             "snowfall_water_equivalent", "snowfall_height"]},
@@ -369,7 +372,7 @@ def osservazioni_altoadige(stazioni, t0, t1):
 
     def una(s):
         oss = {}
-        for sens, var in (("LT", "T"), ("LF", "UR")):
+        for sens, var in (("LT", "T"), ("LF", "UR"), ("N", "P")):
             try:
                 serie = _get_bz("timeseries", {"station_code": s["codice"], "sensor_code": sens,
                                                "output_format": "JSON", "date_from": da, "date_to": a})

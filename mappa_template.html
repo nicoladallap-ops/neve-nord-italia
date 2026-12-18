@@ -42,6 +42,9 @@
   .neve-tt .neve-nota { color:#7d7c77; }
   .neve-tab td { padding:0 4px; font-size:12px; }
   .neve-celle { image-rendering: pixelated; }
+  .schede { display:flex; gap:14px; }
+  .legenda-cm { display:grid; grid-template-columns:repeat(9, 1fr); gap:1px; margin:6px 0 2px; font-size:10.5px; color:var(--ink2); text-align:center; }
+  .legenda-cm span.c { height:12px; display:block; border-radius:1px; }
   #apri { display:none; }
   @media (max-width: 700px) {
     #pannello { position:absolute; right:0; top:0; z-index:1000; transform:translateX(100%); transition:transform .2s; box-shadow:-2px 0 8px rgba(0,0,0,.15); }
@@ -62,9 +65,20 @@
     <input type="range" id="slider" min="0" max="0" step="1" value="0">
 
     <div class="blocco">
+      <h2>Cosa mostrare</h2>
+      <div class="schede">
+        <label><input type="radio" name="vista" value="limite" checked> limite neve</label>
+        <label><input type="radio" name="vista" value="cm"> neve fresca (cm)</label>
+      </div>
+      <div id="blocco-cm" style="display:none">
+        <div class="legenda-cm" id="leg-cm"></div>
+        <div class="nota" id="nota-cm"></div>
+      </div>
+    </div>
+
+    <div class="blocco" id="blocco-limite">
       <h2>Limite neve da</h2>
       <select id="fonte"></select>
-      <label><input type="checkbox" id="chk-omo"> con l'omotermia (raffreddamento da fusione nelle valli)</label>
       <label><input type="checkbox" id="chk-linea" checked> linea della neve</label>
       <label>opacità <input type="range" id="opacita" min="0.2" max="1" step="0.05" value="0.72"></label>
       <div class="legenda" id="leg-dist"></div>
@@ -78,6 +92,16 @@
       <label><input type="checkbox" id="chk-migliore"> modello migliore per zona</label>
       <label><input type="checkbox" id="chk-spread"> disaccordo tra i modelli</label>
       <label><input type="checkbox" id="chk-prec"> precipitazione oraria (miscela)</label>
+      <div id="blocco-vento">
+        <label><input type="checkbox" id="chk-ventoneve"> effetto del vento sulla neve fresca</label>
+        <div id="leg-ventoneve" style="display:none">
+          <div class="legenda"><span style="background:#8c510a"></span><span style="background:#bf812d"></span><span style="background:#dfc27d"></span><span style="background:#e8e6df"></span><span style="background:#80cdc1"></span><span style="background:#35978f"></span><span style="background:#01665e"></span></div>
+          <div class="scala"><span>meno neve (sottovento, esposto)</span><span>più neve (stau, riparo)</span></div>
+          <div class="nota">Blocco di 6 ore che contiene l'ora scelta. Già compreso nei cm di neve fresca.</div>
+        </div>
+        <label><input type="checkbox" id="chk-frecce"> vento <select id="livello-vento" style="width:auto;margin-left:4px"></select></label>
+        <div class="nota" id="nota-frecce" style="display:none">Numeri in km/h; la freccia indica dove va il vento.</div>
+      </div>
       <div class="modelli-col" id="leg-modelli"></div>
     </div>
 
@@ -90,7 +114,7 @@
     <div class="blocco">
       <h2>Località</h2>
       <table class="ver" id="localita"></table>
-      <div class="nota">Limite (miscela) e cosa cade alla quota del paese, se precipita.</div>
+      <div class="nota">Limite (miscela) e cosa cade alla quota del paese nell'ora scelta; neve fresca tra adesso e l'ora scelta.</div>
     </div>
 
     <div class="blocco">
@@ -131,7 +155,7 @@
   $("sottotitolo").textContent = D.sottotitolo || "";
   $("crediti").innerHTML = D.crediti || "";
   var sel = $("fonte");
-  [["misto", "Miscela pesata dei modelli (consigliata)"], ["migliore", "Modello migliore in ogni zona"]].concat(
+  [["misto", "Miscela pesata dei modelli, con omotermia (consigliata)"], ["migliore", "Modello migliore in ogni zona"]].concat(
     D.modelli.map(function (m) { return [m.id, m.nome + " (corsa " + m.corsa_testo + ")"]; })).forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
   });
@@ -162,16 +186,16 @@
     $("ora-nota").textContent = o.nota || "";
   }
   function aggiornaLocalita() {
-    var h = +slider.value, omo = $("chk-omo").checked;
-    $("localita").innerHTML = "<tr><th>località</th><th>quota</th><th>limite</th><th></th></tr>" + (D.localita || []).map(function (l) {
-      var L = l.limite[h], o = l.omo[h], p = l.prec[h];
+    var h = +slider.value;
+    $("localita").innerHTML = "<tr><th>località</th><th>quota</th><th>limite</th><th></th><th>neve fresca</th></tr>" + (D.localita || []).map(function (l) {
+      var L = l.limite[h], p = l.prec[h], c = l.cm ? l.cm[h] : null;
       if (L === null || L === undefined) return "";
-      if (omo && o) L -= o;
       var cosa = p === null || p < 0.2 ? "–" : (L <= l.quota ? "neve" : (L - l.quota < 150 ? "mista" : "pioggia"));
-      return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m</td><td>" + cosa + "</td></tr>";
+      var tc = c === null || c === undefined || c < 0.2 ? "–" : c < 1 ? "tracce" : Math.round(c) + " cm";
+      return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m</td><td>" + cosa + "</td><td>" + tc + "</td></tr>";
     }).join("");
   }
-  slider.addEventListener("input", function () { neve.ora(+slider.value); etichette(); aggiornaInfo(); aggiornaLocalita(); });
+  slider.addEventListener("input", function () { neve.ora(+slider.value); etichette(); aggiornaInfo(); aggiornaLocalita(); if (neve.vista() === "cm") notaCm(); });
   var timer = null;
   $("play").addEventListener("click", function () {
     if (timer) { clearInterval(timer); timer = null; $("play").textContent = "▶"; return; }
@@ -181,7 +205,25 @@
   neve.ora(+slider.value); etichette(); aggiornaLocalita();
 
   sel.addEventListener("change", function () { neve.fonte(sel.value); aggiornaInfo(); });
-  $("chk-omo").addEventListener("change", function () { neve.omotermia($("chk-omo").checked); aggiornaInfo(); aggiornaLocalita(); });
+  // limite neve oppure neve fresca accumulata
+  var LC = neve.legendaCm;
+  $("leg-cm").innerHTML = LC.colori.map(function (c) { return "<span class='c' style='background:" + c + "'></span>"; }).join("") +
+    LC.nomi.map(function (n) { return "<span>" + n + "</span>"; }).join("");
+  function notaCm() {
+    var iv = neve.intervalloCm();
+    $("nota-cm").textContent = iv[0] === iv[1] ? "Sposta il cursore delle ore: la neve fresca si somma tra adesso e l'ora scelta." :
+      "Neve fresca caduta da " + iv[0].testo + " a " + iv[1].testo + " (stima: rapporto neve/acqua e fusione al suolo vicino al limite).";
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("input[name=vista]"), function (r) {
+    r.addEventListener("change", function () {
+      var cm = r.value === "cm" && r.checked;
+      if (!r.checked) return;
+      if (cm && +slider.value === (D.indice_adesso || 0)) { slider.value = D.ore.length - 1; neve.ora(+slider.value); etichette(); aggiornaLocalita(); }
+      $("blocco-cm").style.display = cm ? "" : "none";
+      $("blocco-limite").style.opacity = cm ? 0.45 : 1;
+      neve.vista(r.value); notaCm(); aggiornaInfo();
+    });
+  });
   $("chk-linea").addEventListener("change", function () { neve.linea($("chk-linea").checked); });
   $("opacita").addEventListener("input", function () { neve.opacita(+$("opacita").value); });
   function interruttore(id, lv) {
@@ -193,6 +235,16 @@
   interruttore("chk-migliore", neve.migliore);
   interruttore("chk-spread", neve.disaccordo);
   interruttore("chk-prec", neve.precipitazione);
+  if (neve.ventoNeve) {
+    interruttore("chk-ventoneve", neve.ventoNeve);
+    $("chk-ventoneve").addEventListener("change", function () { $("leg-ventoneve").style.display = $("chk-ventoneve").checked ? "" : "none"; });
+  } else $("chk-ventoneve").parentNode.style.display = "none";
+  if (neve.livelliVento.length) {
+    neve.livelliVento.forEach(function (l) { var o = document.createElement("option"); o.value = l[0]; o.textContent = l[1]; $("livello-vento").appendChild(o); });
+    interruttore("chk-frecce", neve.frecce);
+    $("chk-frecce").addEventListener("change", function () { $("nota-frecce").style.display = $("chk-frecce").checked ? "" : "none"; });
+    $("livello-vento").addEventListener("change", function () { neve.livelloVento($("livello-vento").value); });
+  } else $("chk-frecce").parentNode.style.display = "none";
   $("apri").addEventListener("click", function () { $("pannello").classList.toggle("aperto"); });
 
   // riquadro informativo nel punto cliccato
@@ -202,13 +254,17 @@
     if (!punto) return;
     var v = neve.valori(punto.lat, punto.lng), zt = neve.quotaTerreno(punto.lat, punto.lng), fonte = neve.fonte();
     var L0 = fonte === "misto" ? v.misto : fonte === "migliore" ? (v.migliore ? v.limiti[v.migliore.id] : NaN) : v.limiti[fonte];
-    var Lf = $("chk-omo").checked && v.omo === v.omo ? L0 - v.omo : L0;
+    var Lf = L0;
     var h = "<table>";
     h += "<tr><td>Quota del terreno</td><td>" + m(zt) + "</td></tr>";
     h += "<tr><td><b>Limite neve</b> (" + (sel.options[sel.selectedIndex].text.split(" (")[0]) + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
     if (zt === zt && Lf === Lf) h += "<tr><td colspan=2>" + (zt >= Lf ? "neve al suolo: terreno " + m(zt - Lf) + " sopra il limite" : "pioggia al suolo: limite " + m(Lf - zt) + " sopra il terreno") + "</td></tr>";
-    if (v.omo === v.omo && v.omo > 5) h += "<tr><td>Abbassamento da omotermia</td><td>" + m(v.omo) + "</td></tr>";
+    if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;di cui omotermia</td><td>−" + m(v.omo) + "</td></tr>";
     if (v.prec === v.prec) h += "<tr><td>Precipitazione nell'ora</td><td>" + v.prec.toFixed(1).replace(".", ",") + " mm</td></tr>";
+    if (zt === zt) { var c = neve.cm(punto.lat, punto.lng), iv = neve.intervalloCm();
+      var fv = neve.fattoreVento(punto.lat, punto.lng);
+      if (Math.abs(fv - 1) >= 0.08) h += "<tr><td>Effetto del vento sulla neve</td><td>" + (fv > 1 ? "+" : "−") + Math.round(Math.abs(fv - 1) * 100) + "%</td></tr>";
+      if (iv[0] !== iv[1]) h += "<tr><td>Neve fresca (" + iv[0].testo.slice(4) + " → " + iv[1].testo.slice(4) + ")</td><td>" + (c < 0.2 ? "0 cm" : c < 1 ? "tracce" : Math.round(c) + " cm") + "</td></tr>"; }
     if (v.spread === v.spread) h += "<tr><td>Disaccordo tra i modelli</td><td>± " + m(v.spread) + "</td></tr>";
     if (v.migliore) h += "<tr><td>Modello migliore qui</td><td>" + v.migliore.nome + "</td></tr>";
     h += "</table><table style='margin-top:6px'>";
