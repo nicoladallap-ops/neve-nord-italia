@@ -98,6 +98,12 @@
       }
       this.oro = {g: O.griglia, B: O.ore_blocco, F: F};
     }
+    this.fen = null;
+    if (D.fen) {
+      var nt = b64u8(D.fen.naso_t), tf = b64u8(D.fen.t_fondo);
+      this.fen = {cat: b64u8(D.fen.cat), naso_t: new Int8Array(nt.buffer, nt.byteOffset, nt.length), naso_z: b64u8(D.fen.naso_z),
+                  t_fondo: new Int8Array(tf.buffer, tf.byteOffset, tf.length), nomi: D.fen.nomi || {}};
+    }
     this.venti = null;
     if (D.vento && D.vento.livelli && D.vento.livelli.length) {
       var VV = {g: D.vento.griglia, livelli: {}};
@@ -133,6 +139,15 @@
     var a = this.modoCm === "inizio" ? 0 : this.adesso;
     return [a, Math.max(a, ora)];
   };
+  // categoria del profilo verticale nella cella piu' vicina (0 = niente)
+  Dati.prototype.fenomeno = function (ora, gx, gy) {
+    if (!this.fen) return 0;
+    var x = Math.round(gx), y = Math.round(gy);
+    if (x < 0 || y < 0 || x >= this.nx || y >= this.ny) return 0;
+    return this.fen.cat[ora * this.N + y * this.nx + x];
+  };
+  // la neve che arriva al suolo con gelicidio o granuli non e' neve fresca; con neve parzialmente fusa la meta'
+  function fattoreFen(c) { return c >= 3 ? 0 : c === 2 ? 0.5 : 1; }
   // indice nella griglia del vento (~650 m) del punto con coordinate di griglia comune gx, gy (-1 fuori)
   Dati.prototype.idxOro = function (gx, gy) {
     if (!this.oro) return -1;
@@ -149,7 +164,7 @@
     var iv = this.intervallo(ora), tot = 0, io = this.idxOro(gx, gy);
     for (var h = iv[0] + 1; h <= iv[1]; h++) {
       var Lm = this.limite("misto", h, gx, gy), P = this.campo(this.prec, h, gx, gy, 0.1);
-      if (Lm === Lm && P === P) tot += neveOra(z - Lm, P * this.fattoreVento(h, io), this.NEVE);
+      if (Lm === Lm && P === P) tot += neveOra(z - Lm, P * this.fattoreVento(h, io), this.NEVE) * fattoreFen(this.fenomeno(h, gx, gy));
     }
     return tot;
   };
@@ -288,9 +303,10 @@
         if (gx < 0 || gy < 0 || gx > nx - 1 || gy > ny - 1 || z[p] !== z[p]) { px[o4 + 3] = 0; continue; }
         var x0 = Math.min(nx - 2, gx | 0), y0 = Math.min(ny - 2, gy | 0), fx = gx - x0, fy = gy - y0, off = y0 * nx + x0;
         var wa = (1 - fx) * (1 - fy), wb = fx * (1 - fy), wc = (1 - fx) * fy, wd = fx * fy, tot = 0, io = dati.idxOro(gx, gy);
+        var cell = Math.round(gy) * nx + Math.round(gx), fcat = dati.fen ? dati.fen.cat : null;
         for (var h = iv[0] + 1; h <= iv[1]; h++) {
           var b0 = h * N + off, Lq = bil(lim, b0, nx, wa, wb, wc, wd), Pq = bil(prec, b0, nx, wa, wb, wc, wd);
-          if (Lq === Lq && Pq === Pq) tot += neveOra(z[p] - Lq * 20, Pq * 0.1 * dati.fattoreVento(h, io), NV);
+          if (Lq === Lq && Pq === Pq) tot += neveOra(z[p] - Lq * 20, Pq * 0.1 * dati.fattoreVento(h, io), NV) * (fcat ? fattoreFen(fcat[h * N + cell]) : 1);
         }
         var k = classeCm(tot);
         if (k < 0) { px[o4 + 3] = 0; continue; }
@@ -398,6 +414,18 @@
       lvVentoNeve._aggiorna = function () { lvVentoNeve.setUrl(immagineGriglia(GO, coloreVento)); };
     }
 
+    // gelicidio, granuli, lame calde, colonna a 0 °C (celle colorate solo dove c'e' qualcosa)
+    var COLORI_FEN = {1: [126, 200, 227], 2: [179, 157, 219], 3: [198, 40, 40], 4: [239, 108, 0], 5: [249, 168, 37]};
+    var lvFenomeni = null;
+    if (dati.fen) {
+      lvFenomeni = celle("fenomeni", function (i, out) {
+        var c = dati.fen.cat[stato.ora * dati.N + i];
+        if (!c) return false;
+        var k = COLORI_FEN[c]; out[0] = k[0]; out[1] = k[1]; out[2] = k[2]; out[3] = 255; return true;
+      });
+      lvFenomeni.setOpacity(0.75);
+    }
+
     // frecce del vento a un livello
     stato.livelloVento = dati.venti ? Object.keys(dati.venti.livelli)[0] : null;
     var Frecce = L.GridLayer.extend({
@@ -497,10 +525,20 @@
       ora: function (o) {
         if (o === undefined) return stato.ora;
         stato.ora = Math.max(0, Math.min(dati.nore - 1, o));
-        ridipingi(); [lvMigliore, lvSpread, lvPrec, lvVentoNeve, lvFrecce].forEach(function (l) { if (l && map.hasLayer(l)) l._aggiorna(); });
+        ridipingi(); [lvMigliore, lvSpread, lvPrec, lvVentoNeve, lvFrecce, lvFenomeni].forEach(function (l) { if (l && map.hasLayer(l)) l._aggiorna(); });
         aggiornaStazioni();
       },
       fonte: function (f) { if (f === undefined) return stato.fonte; stato.fonte = f; ridipingi(); },
+      fenomeni: lvFenomeni,
+      coloriFenomeni: COLORI_FEN,
+      nomiFenomeni: dati.fen ? dati.fen.nomi : {},
+      fenomenoPunto: function (lat, lon) {
+        var gg = dati.gxy(lat, lon), c = dati.fenomeno(stato.ora, gg[0], gg[1]);
+        if (!c) return null;
+        var o = stato.ora * dati.N + Math.round(gg[1]) * dati.nx + Math.round(gg[0]);
+        var nt = dati.fen.naso_t[o], nz = dati.fen.naso_z[o], tf = dati.fen.t_fondo[o];
+        return {cat: c, nome: dati.fen.nomi[c], naso_t: nt === -128 ? null : nt / 10, naso_z: nz === 255 ? null : nz * 20, t_fondo: tf === -128 ? null : tf / 10};
+      },
       ventoNeve: lvVentoNeve,
       frecce: lvFrecce,
       livelliVento: dati.venti ? Object.keys(dati.venti.livelli).map(function (k) { return [k, dati.venti.livelli[k].nome]; }) : [],
@@ -584,6 +622,14 @@
         if (Math.abs(fv - 1) >= 0.08) h += "<br><span class='n'>vento qui: " + (fv > 1 ? "+" : "−") + Math.round(Math.abs(fv - 1) * 100) + "% di neve (" + (fv > 1 ? "stau o riparo" : "sottovento o esposto") + ")</span>";
         h += "<br>neve fresca <b>" + testoCm(c) + "</b> <span class='n'>(" + D.ore[iv[0]].testo.slice(4) + " → " + D.ore[iv[1]].testo.slice(4) + ")</span>";
       }
+      if (dati.fen) {
+        var fc = dati.fenomeno(stato.ora, gg[0], gg[1]);
+        if (fc) {
+          var oo = stato.ora * dati.N + Math.round(gg[1]) * dati.nx + Math.round(gg[0]), nt = dati.fen.naso_t[oo], nz = dati.fen.naso_z[oo];
+          h += "<br><b style='color:rgb(" + COLORI_FEN[fc].join(",") + ")'>⚠ " + dati.fen.nomi[fc] + "</b>";
+          if (nt !== -128 && nz !== 255) h += " <span class='n'>(lama calda " + (nt > 0 ? "+" : "") + (nt / 10).toFixed(1).replace(".", ",") + " °C a " + nz * 20 + " m)</span>";
+        }
+      }
       if (map.hasLayer(lvFrecce) && stato.livelloVento) {
         var wv = dati.vento(stato.livelloVento, stato.ora, ll.lat, ll.lng);
         if (wv) {
@@ -605,5 +651,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.4"};
+  global.NeveNordItalia = {crea: crea, versione: "1.5"};
 })(window);

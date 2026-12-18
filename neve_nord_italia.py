@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 import nni_dati as D
+import nni_profili as PR
 import nni_vento as V
 
 # ------------------------------------------------------------------ impostazioni
@@ -34,6 +35,8 @@ ORE_INDIETRO = 6          # ore passate confrontate con le stazioni (e mostrate 
 ORE_AVANTI = 24           # ore di previsione
 ORE_OSSERVAZIONI = 24     # ore di osservazioni usate per riconoscere le stazioni di libera atmosfera
 TAU_PESI = 12.0           # ore: dopo circa 12 ore i pesi dei modelli tornano quasi uguali
+PESO_MAX = 0.5            # nessun modello puo' pesare piu' della meta'
+
 TW_NEVE = 1.3             # bulbo umido (°C) che separa neve e pioggia
 GAMMA_TW = 0.0055         # gradiente del bulbo umido in aria satura (°C/m)
 RAGGIO_PESI_KM = 30.0     # raggio entro cui una stazione influenza i pesi
@@ -56,6 +59,8 @@ LOCALITA = [   # nome, lat, lon, quota
 ]
 
 VENTI = ["u10m", "v10m", "u850hPa", "v850hPa", "u700hPa", "v700hPa"]
+LIVELLI_PROFILO = [1000, 950, 925, 900, 850, 800, 750, 700]
+CAMPI_PROFILO = [f"{k}_{p}" for p in LIVELLI_PROFILO for k in ("pt", "pz", "pw")] + ["t2", "tw2"]
 LAT_C, LON_C = 45.95, 11.75
 KM_X, KM_Y = 111.32 * np.cos(np.radians(LAT_C)), 111.32
 
@@ -144,6 +149,12 @@ def derivati(mod, t):
     lim[manca] = limite_da_superficie(tw[manca], zz[manca])
     p = f.get("precipitation")
     out = {"t": T, "tw": tw, "lim": lim, "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
+    for p in LIVELLI_PROFILO:
+        kt, kr, kz = f"temperature_{p}hPa", f"relative_humidity_{p}hPa", f"geopotential_height_{p}hPa"
+        if kt in f and kr in f and kz in f:
+            tp = f[kt].astype(float)
+            out[f"pt_{p}"], out[f"pz_{p}"] = tp, f[kz].astype(float)
+            out[f"pw_{p}"] = bulbo_umido_p(tp, D.rugiada(tp, f[kr].astype(float)), p)
     for liv in ("10m", "850hPa", "700hPa"):
         if f"wind_u_component_{liv}" in f and f"wind_v_component_{liv}" in f:
             out[f"u{liv}"], out[f"v{liv}"] = f[f"wind_u_component_{liv}"].astype(float), f[f"wind_v_component_{liv}"].astype(float)
@@ -507,6 +518,11 @@ def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     if not mod["ore"]:
         print(f"  {m['nome']:13s} nessuna ora utile nella finestra")
         return
+    if m["id"] == "icon_d2_ruc":
+        try:
+            D.storia_ruc(mod, ore, ore[ORE_INDIETRO])
+        except Exception as err:
+            print(f"  {m['nome']:13s} corse precedenti non disponibili ({type(err).__name__})")
 
     interp = Interpolatore(mod["lat"], mod["lon"], mod["hsurf"])
     ig, wg = interp.verso(LAT.ravel(), LON.ravel())
@@ -518,14 +534,22 @@ def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
             continue
         d = derivati(mod, t)
         nativi[t] = d
+        d["t2"], d["tw2"] = d["t"], d["tw"]
         campi["lim"][h] = interp.applica(d["lim"], ig, wg).reshape(LAT.shape)
         campi["prec"][h] = interp.applica(d["prec"], ig, wg).reshape(LAT.shape)
-        for k in VENTI:
+        for k in VENTI + (CAMPI_PROFILO if any(x.startswith("pt_") for x in d) else []):
             if k in d:
                 campi.setdefault(k, np.full((len(ore),) + LAT.shape, np.nan, np.float32))[h] = interp.applica(d[k], ig, wg).reshape(LAT.shape)
     mb = f", {mod['mb']:.1f} MB" if mod.get("mb") else ""
-    print(f"  {m['nome']:13s} corsa {ora_testo(mod['corsa'])}, {len(nativi)} ore{mb}, {time.time() - t1:.0f} s")
+    extra = ""
+    if mod.get("storia"):
+        st_ = mod["storia"]
+        extra = (f" (+{st_['passato']} ore passate dalle corse precedenti, verifica su {st_['verifica']} ore a 3 h di anticipo,"
+                 f" {st_['precedenti']} ore future mediate con le 2 corse precedenti)")
+    print(f"  {m['nome']:13s} corsa {ora_testo(mod['corsa'])}, {len(nativi)} ore{mb}, {time.time() - t1:.0f} s{extra}")
     modelli.append(m)
+    if any(k.startswith("pt_") for k in campi):
+        campi["hs"] = interp.applica(np.nan_to_num(mod["hsurf"]), ig, wg).reshape(LAT.shape)
     per_modello[m["id"]] = {"mod": mod, "interp": interp, "campi": campi, "nativi": nativi}
 
 
@@ -584,8 +608,14 @@ def esegui(cartella=".", apri=True):
         pm = per_modello[m["id"]]
         i, w, dz = pm["interp"].stazioni(lat_s, lon_s, z_s) if len(stazioni) else (None, None, None)
         serie = np.full((len(ore_ver), len(stazioni)), np.nan)
+        ver_t = pm["mod"].get("verifica_t")              # RUC: previsioni fatte 3 ore prima
         for h, t in enumerate(ore_ver):
-            if t in pm["nativi"] and len(stazioni):
+            if not len(stazioni):
+                continue
+            if ver_t is not None:
+                if t in ver_t:
+                    serie[h] = pm["interp"].in_stazione(ver_t[t], i, w, dz)
+            elif t in pm["nativi"]:
                 serie[h] = pm["interp"].in_stazione(pm["nativi"][t]["t"], i, w, dz)
         mod_in_staz[m["id"]] = serie
         oss = np.stack([A["T"][k_oss[t]] for t in ore_ver]) if ore_ver and len(stazioni) else np.zeros((0, len(stazioni)))
@@ -608,6 +638,10 @@ def esegui(cartella=".", apri=True):
     else:
         w_skill = np.ones((len(ids), ny * nx))
     w_skill /= w_skill.sum(0, keepdims=True)
+    if len(ids) > 2:                                 # moderazione: nessun modello oltre il 50% del peso
+        for _ in range(4):
+            w_skill = np.minimum(w_skill, PESO_MAX)
+            w_skill /= w_skill.sum(0, keepdims=True)
     bias_tutti = np.stack([np.nan_to_num(per_modello[k]["bias"]) if per_modello[k]["bias"] is not None else np.zeros(ny * nx) for k in ids])
     lim = np.stack([per_modello[k]["campi"]["lim"] for k in ids])            # [modello, ora, y, x]
     prec = np.stack([per_modello[k]["campi"]["prec"] for k in ids])
@@ -673,13 +707,28 @@ def esegui(cartella=".", apri=True):
         else:
             print("  pluviometri: nessuna ora con precipitazione da confrontare")
 
-    # 8. tabella delle localita'
-    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento)
+    # 8. profilo verticale: lame calde, colonna a 0 °C, gelicidio
+    print("\n8) Profilo verticale: lame calde e gelicidio")
+    fen = fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill, prec_m, stazioni, A, ore_oss, tpi)
+    if fen is None:
+        print("  nessun modello con il profilo verticale disponibile")
+    else:
+        futuro = [h for h, t in enumerate(ore) if t >= t0]
+        for k_, nome in ((3, "gelicidio"), (4, "gelicidio e granuli"), (5, "granuli di ghiaccio"), (2, "neve parzialmente fusa"),
+                         (1, "colonna vicina a 0 °C")):
+            n_ = int((fen["cat"][futuro] == k_).any(axis=0).sum())
+            if n_:
+                print(f"  {nome}: possibile in {n_} celle (circa {n_ * 5} km²) nelle prossime ore")
+        if not (fen["cat"][futuro] > 0).any():
+            print("  nessun segnale nelle prossime ore")
 
-    # 9. esportazione
-    print("\n8) Mappa")
+    # 9. tabella delle localita'
+    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento, fen)
+
+    # 10. esportazione
+    print("\n9) Mappa")
     dati = esporta(ore, t0, modelli, per_modello, misto, omo, prec_m, spread, migliore, pesi_ora, stazioni, libera,
-                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento)
+                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen)
     html = scrivi_html(dati)
     print(f"  {html}  ({os.path.getsize(html) / 1e6:.1f} MB)   tempo totale {time.time() - t_inizio:.0f} s")
     D.pulisci_cache()
@@ -777,6 +826,66 @@ def fattore_vento_punto(vento, lat, lon, nore):
     return np.array([f[vento["idx_blocco"][h]] for h in range(nore)])
 
 
+def fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill, prec_m, stazioni, A, ore_oss, tpi):
+    """Lame calde, colonna vicina a 0 °C, gelicidio e granuli: categoria per cella e ora (vedi nni_profili)."""
+    con_profilo = [m["id"] for m in modelli if "hs" in per_modello[m["id"]]["campi"]]
+    if ter is None or not con_profilo:
+        return None
+    nore, (ny, nx) = len(ore), LAT.shape
+    fondo = ter["fondo"].ravel().astype(float)
+    xy_c = km(LAT.ravel(), LON.ravel())
+    lat_s = np.array([s_["lat"] for s_ in stazioni]); lon_s = np.array([s_["lon"] for s_ in stazioni])
+    xy_s = km(lat_s, lon_s) if len(stazioni) else np.zeros((0, 2))
+    g = D.GRIGLIA
+    cella_s = (np.clip(np.round((g["lat_n"] - lat_s) / g["dlat"]), 0, ny - 1).astype(int) * nx +
+               np.clip(np.round((lon_s - g["lon0"]) / g["dlon"]), 0, nx - 1).astype(int)) if len(stazioni) else np.zeros(0, int)
+
+    def alla_quota(prof, z):
+        col = prof[:, cella_s]
+        return np.array([np.interp(z[j], PR.QUOTE, np.nan_to_num(col[:, j], nan=0)) if np.isfinite(col[:, j]).any() else np.nan
+                         for j in range(len(z))])
+
+    cat = np.zeros((nore, ny, nx), np.uint8)
+    naso_t = np.full((nore, ny, nx), np.nan, np.float32)
+    naso_z = np.full((nore, ny, nx), np.nan, np.float32)
+    t_fondo = np.full((nore, ny, nx), np.nan, np.float32)
+    lago0 = np.zeros(ny * nx, np.float32)
+    k_t0 = ore.index(t0)
+    pos = [ids.index(i) for i in con_profilo]
+    for h, t in enumerate(ore):
+        profili, profili_w, pesi = [], [], []
+        for i, mid in zip(pos, con_profilo):
+            c = per_modello[mid]["campi"]
+            liv = [p for p in LIVELLI_PROFILO if f"pt_{p}" in c and np.isfinite(c[f"pt_{p}"][h]).any()]
+            if not liv or not np.isfinite(c["t2"][h]).any():
+                continue
+            zs = np.nan_to_num(c["hs"].ravel())
+            profili.append(PR.profilo_su_quote([c[f"pt_{p}"][h].ravel() for p in liv], [c[f"pz_{p}"][h].ravel() for p in liv],
+                                               c["t2"][h].ravel(), zs))
+            profili_w.append(PR.profilo_su_quote([c[f"pw_{p}"][h].ravel() for p in liv], [c[f"pz_{p}"][h].ravel() for p in liv],
+                                                 c["tw2"][h].ravel(), zs))
+            pesi.append(w_skill[i])
+        if not profili:
+            continue
+        W = np.array(pesi)[:, None, :] * np.stack([np.isfinite(x) for x in profili])
+        sw = W.sum(0)
+        T = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili))).sum(0) / np.maximum(sw, 1e-9), np.nan)
+        TW = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili_w))).sum(0) / np.maximum(sw, 1e-9), np.nan)
+        # laghi d'aria fredda: osservati nelle ore passate, poi si attenuano
+        if t <= t0 and t in ore_oss and len(stazioni):
+            lago = PR.lago_freddo(stazioni, A["T"][ore_oss.index(t)], T, alla_quota, fondo, xy_c, xy_s, tpi)
+            if h == k_t0:
+                lago0 = lago
+        else:
+            lago = lago0 * np.exp(-max(0.0, (t - t0).total_seconds() / 3600) / PR.TAU_LAGO)
+        peso_z = np.clip(1 - (PR.QUOTE[:, None] - fondo[None, :]) / PR.SPESSORE_LAGO, 0, 1)
+        T = T + lago[None, :] * peso_z
+        TW = TW + lago[None, :] * peso_z
+        c_, nt, nz, tf, _ = PR.classifica(T, TW, fondo, prec_m[h].ravel())
+        cat[h], naso_t[h], naso_z[h], t_fondo[h] = c_.reshape(ny, nx), nt.reshape(ny, nx), nz.reshape(ny, nx), tf.reshape(ny, nx)
+    return {"cat": cat, "naso_t": naso_t, "naso_z": naso_z, "t_fondo": t_fondo, "modelli": con_profilo}
+
+
 def salva_verifica_pluviometri(ver, t0):
     """Una riga per esecuzione in stazioni/verifica_pluviometri.csv: servira' a tarare A_BASSI."""
     nome = os.path.join(D.CARTELLA_STAZIONI, "verifica_pluviometri.csv")
@@ -790,7 +899,7 @@ def salva_verifica_pluviometri(ver, t0):
                     f"{ver['mae_base']:.1f}", f"{ver['mae_corr']:.1f}", f"{ver['sxy']:.2f}", f"{ver['sxx']:.2f}"])
 
 
-def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None):
+def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None):
     g = D.GRIGLIA
     righe = []
     for nome, la, lo, q in LOCALITA:
@@ -809,11 +918,12 @@ def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None):
         righe.append({"nome": nome, "lat": la, "lon": lo, "quota": q, "limite": Lq, "omo": val(omo), "prec": Pq,
                       "cm_ora": neve_per_ora(Lq, Pq, q, fattore_vento_punto(vento, la, lo, len(ore)))})
         righe[-1]["cm"] = cm_cumulati(righe[-1]["cm_ora"], ore.index(t0))
+        righe[-1]["fen"] = fen["cat"][:, int(round(y)), int(round(x))].astype(int) if fen is not None else np.zeros(len(ore), int)
     return righe
 
 
 def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, pesi_ora, stazioni, libera, residuo, A,
-            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None):
+            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None):
     g = D.GRIGLIA
     campi_lim = {"misto": b64(codifica(misto, 20))}
     for m in modelli:
@@ -868,7 +978,8 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                    "Elaborazione sperimentale, non un servizio ufficiale.",
         "localita": [{"nome": r["nome"], "lat": r["lat"], "lon": r["lon"], "quota": r["quota"],
                       "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"]),
-                      "cm_ora": [round(float(v), 2) for v in r["cm_ora"]]} for r in righe],
+                      "cm_ora": [round(float(v), 2) for v in r["cm_ora"]], "fen": [int(v) for v in r["fen"]]} for r in righe],
+        "fen": esporta_fenomeni(fen),
         "oro": esporta_oro(vento),
         "vento": esporta_venti(vento, len(ore)),
         "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM},
@@ -881,6 +992,20 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
     with open(arch, "w", encoding="utf-8") as f:
         json.dump(dati, f, ensure_ascii=False, separators=(",", ":"))
     return dati
+
+
+def esporta_fenomeni(fen):
+    if fen is None:
+        return None
+
+    def i8(a, scala):
+        o = np.full(a.shape, -128, np.int8)
+        ok = np.isfinite(a)
+        o[ok] = np.clip(np.round(a[ok] * scala), -127, 127).astype(np.int8)
+        return b64(o)
+    return {"cat": b64(fen["cat"]), "naso_t": i8(fen["naso_t"], 10), "naso_z": b64(codifica(fen["naso_z"], 20)),
+            "t_fondo": i8(fen["t_fondo"], 10), "nomi": {str(k): v for k, v in PR.NOMI.items() if k},
+            "modelli": fen["modelli"]}
 
 
 def esporta_oro(vento):

@@ -47,7 +47,8 @@ MODELLI = [
     {"id": "icon_2i", "nome": "ICON-2I", "fonte": "om", "om": "italia_meteo_arpae_icon_2i", "colore": "#009E73",
      "risoluzione": "2,2 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
                                             "snowfall_water_equivalent", "snowfall_height", "freezing_level_height"] +
-     [f"wind_{p}_{l}" for p in ("speed", "direction") for l in ("10m", "850hPa", "700hPa")]},
+     [f"wind_{p}_{l}" for p in ("speed", "direction") for l in ("10m", "850hPa", "700hPa")] +
+     [f"{p}_{l}hPa" for p in ("temperature", "relative_humidity", "geopotential_height") for l in (1000, 925, 850, 700)]},
     {"id": "arome", "nome": "AROME 2,5 km", "fonte": "om", "om": "meteofrance_arome_france0025", "colore": "#0072B2",
      "risoluzione": "2,5 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
                                             "snowfall_water_equivalent"] +
@@ -55,7 +56,8 @@ MODELLI = [
      [f"wind_{c}_component_{l}" for c in ("u", "v") for l in ("10m", "850hPa", "700hPa")]},
     {"id": "claef", "nome": "C-LAEF", "fonte": "om", "om": "geosphere_claef_austria", "colore": "#56B4E9",
      "risoluzione": "2,5 km", "variabili": ["temperature_2m", "relative_humidity_2m", "precipitation",
-                                            "snowfall_water_equivalent", "snowfall_height"]},
+                                            "snowfall_water_equivalent", "snowfall_height"] +
+     [f"{p}_{l}hPa" for p in ("temperature", "relative_humidity", "geopotential_height") for l in (1000, 950, 925, 900, 850, 800, 700)]},
 ]
 
 session = requests.Session()
@@ -1029,25 +1031,9 @@ def griglia_icon(base):
     return _GRIGLIA_ICON
 
 
-def scarica_dwd(m, ore, base=DWD_BASE):
-    """ICON-D2 o ICON-D2-RUC del DWD: ultima corsa completa per le ore della finestra."""
-    g = griglia_icon(base)
+def _scarica_corsa(base, modello, corsa, passi, parametri, g):
+    """File GRIB di una corsa (solo i punti del riquadro), con cache su disco."""
     idx, n = g["idx"], int(g["n"])
-    modello = m["dwd"]
-    corse = elenco_corse(base, modello, "T_2M")[::-1][:4]
-    corsa = None
-    for c in corse:
-        inizio = datetime.strptime(c, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
-        passi = [int((t - inizio).total_seconds() // 3600) for t in ore if t >= inizio]
-        passi = [p for p in passi if p <= m["ore_max"]]
-        if passi and all(esiste(url_file(base, modello, p_, c, max(passi))) for p_ in DWD_PARAMS):
-            corsa = c
-            break
-    if corsa is None:
-        raise RuntimeError("nessuna corsa completa")
-    inizio = datetime.strptime(corsa, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
-    # la precipitazione e' cumulata dall'inizio: serve anche il passo prima della prima ora
-    passi = sorted({p for p in passi} | {max(0, min(passi) - 1)})
     cartella = os.path.join(CARTELLA_CACHE, modello, corsa.replace("-", ""))
     os.makedirs(cartella, exist_ok=True)
 
@@ -1066,12 +1052,16 @@ def scarica_dwd(m, ore, base=DWD_BASE):
 
     grezzi = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for (p_, passo), v in ex.map(una, [(p_, passo) for p_ in DWD_PARAMS for passo in passi]):
+        for (p_, passo), v in ex.map(una, [(p_, passo) for p_ in parametri for passo in passi]):
             grezzi[(p_, passo)] = v
+    return grezzi
+
+
+def _campi_dwd(grezzi, inizio, passi, ore):
     campi = {}
     for passo in passi:
         t = inizio + timedelta(hours=passo)
-        if t not in ore:
+        if t not in ore or ("T_2M", passo) not in grezzi:
             continue
         prima = grezzi.get(("TOT_PREC", passo - 1))
         prima_n = grezzi.get(("SNOW_GSP", passo - 1))
@@ -1083,7 +1073,116 @@ def scarica_dwd(m, ore, base=DWD_BASE):
                     "dew_point_2m": grezzi[("TD_2M", passo)] - 273.15,
                     "snowfall_height": lim, "precipitation": np.clip(prec, 0, None),
                     "snowfall_water_equivalent": np.clip(neve, 0, None)}
-    return {"modello": m, "corsa": inizio, "lat": g["lat"], "lon": g["lon"], "hsurf": g["hsurf"], "ore": campi, "mb": None}
+    return campi
+
+
+def _inizio(corsa):
+    return datetime.strptime(corsa, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+
+
+def scarica_dwd(m, ore, base=DWD_BASE):
+    """ICON-D2 o ICON-D2-RUC del DWD: ultima corsa completa per le ore della finestra."""
+    g = griglia_icon(base)
+    modello = m["dwd"]
+    corse = elenco_corse(base, modello, "T_2M")[::-1][:4]
+    corsa = None
+    for c in corse:
+        inizio = _inizio(c)
+        passi = [int((t - inizio).total_seconds() // 3600) for t in ore if t >= inizio]
+        passi = [p for p in passi if p <= m["ore_max"]]
+        if passi and all(esiste(url_file(base, modello, p_, c, max(passi))) for p_ in DWD_PARAMS):
+            corsa = c
+            break
+    if corsa is None:
+        raise RuntimeError("nessuna corsa completa")
+    inizio = _inizio(corsa)
+    # la precipitazione e' cumulata dall'inizio: serve anche il passo prima della prima ora
+    passi = sorted({p for p in passi} | {max(0, min(passi) - 1)})
+    grezzi = _scarica_corsa(base, modello, corsa, passi, DWD_PARAMS, g)
+    return {"modello": m, "corsa": inizio, "lat": g["lat"], "lon": g["lon"], "hsurf": g["hsurf"],
+            "ore": _campi_dwd(grezzi, inizio, passi, ore), "mb": None, "_corse": corse, "_corsa": corsa}
+
+
+# pesi delle corse RUC recenti per le ore future (la piu' nuova conta di piu')
+RUC_PESI_PRECEDENTI = [0.5, 0.3, 0.2]
+RUC_ORE_MEDIA = 12          # le corse precedenti si mescolano solo nelle prime 12 ore
+RUC_ANTICIPO_VERIFICA = 3   # il RUC si verifica con previsioni fatte 3 ore prima, come gli altri modelli
+
+
+def storia_ruc(mod, ore, t0, base=DWD_BASE):
+    """Uso moderato delle corse orarie precedenti del RUC:
+      - ore passate non coperte dall'ultima corsa: dalla corsa partita un'ora prima (quasi un'analisi);
+      - temperatura per la verifica: dalle corse partite 3 ore prima, cosi' il RUC non viene premiato
+        per aver gia' visto le osservazioni;
+      - prime 12 ore future: media pesata dell'ultima corsa con le due precedenti (smorza i salti).
+    Modifica mod sul posto e aggiunge mod['verifica_t']."""
+    g = griglia_icon(base)
+    modello = mod["modello"]["dwd"]
+    disponibili = set(mod.get("_corse") or elenco_corse(base, modello, "T_2M"))
+    nome = lambda t: t.strftime("%Y-%m-%dT%H")
+    aggiunte = {"passato": 0, "verifica": 0, "precedenti": 0}
+    # 1) ore passate
+    for t in ore:
+        # anche l'ora d'inizio dell'ultima corsa: li' la sua precipitazione non c'e' ancora
+        if t > t0 or (t in mod["ore"] and t != mod["corsa"]):
+            continue
+        c = nome(t - timedelta(hours=1))
+        if c not in disponibili:
+            continue
+        grezzi = _scarica_corsa(base, modello, c, [0, 1], DWD_PARAMS, g)
+        campi = _campi_dwd(grezzi, _inizio(c), [1], ore)
+        if t in campi and np.isfinite(campi[t]["temperature_2m"]).any():
+            mod["ore"][t] = campi[t]
+            aggiunte["passato"] += 1
+    # 2) temperatura per la verifica, a pari anticipo
+    mod["verifica_t"] = {}
+    a = RUC_ANTICIPO_VERIFICA
+    for t in ore:
+        if t > t0:
+            continue
+        c = nome(t - timedelta(hours=a))
+        if c not in disponibili:
+            continue
+        grezzi = _scarica_corsa(base, modello, c, [a], ["T_2M"], g)
+        v = grezzi.get(("T_2M", a))
+        if v is not None and np.isfinite(v).any():
+            mod["verifica_t"][t] = v - 273.15
+            aggiunte["verifica"] += 1
+    # 3) media con le corse precedenti nelle prime ore future
+    corsa = mod["_corsa"]
+    future = [t for t in ore if t0 < t <= t0 + timedelta(hours=RUC_ORE_MEDIA) and t in mod["ore"]]
+    precedenti = []
+    for k in (1, 2):
+        c = nome(_inizio(corsa) - timedelta(hours=k))
+        if c not in disponibili or not future:
+            continue
+        ini = _inizio(c)
+        passi = [int((t - ini).total_seconds() // 3600) for t in future]
+        passi = [p for p in passi if p <= mod["modello"]["ore_max"]]
+        if not passi:
+            continue
+        passi = sorted(set(passi) | {max(0, min(passi) - 1)})
+        precedenti.append((RUC_PESI_PRECEDENTI[k], _campi_dwd(_scarica_corsa(base, modello, c, passi, DWD_PARAMS, g), ini, passi, ore)))
+    for t in future:
+        pesi = [(RUC_PESI_PRECEDENTI[0], mod["ore"][t])] + [(p, c[t]) for p, c in precedenti if t in c]
+        if len(pesi) < 2:
+            continue
+        nuovo = {}
+        for k in mod["ore"][t]:
+            if k == "snowfall_height":
+                continue
+            somma = sum(p * np.nan_to_num(c[k]) for p, c in pesi)
+            peso = sum(p * np.isfinite(c[k]) for p, c in pesi)
+            nuovo[k] = np.where(peso > 0, somma / np.maximum(peso, 1e-6), np.nan).astype(np.float32)
+        # il limite: media solo dove tutte le corse lo danno (altrove resta quello dell'ultima corsa)
+        L = [c["snowfall_height"] for _, c in pesi]
+        ok = np.all([np.isfinite(x) for x in L], axis=0)
+        media = sum(p * np.nan_to_num(x) for (p, _), x in zip(pesi, L)) / sum(p for p, _ in pesi)
+        nuovo["snowfall_height"] = np.where(ok, media, mod["ore"][t]["snowfall_height"]).astype(np.float32)
+        mod["ore"][t] = nuovo
+        aggiunte["precedenti"] += 1
+    mod["storia"] = aggiunte
+    return mod
 
 
 def pulisci_cache(giorni=3):

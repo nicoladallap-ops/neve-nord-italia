@@ -96,6 +96,11 @@
       <label><input type="checkbox" id="chk-migliore"> modello migliore per zona</label>
       <label><input type="checkbox" id="chk-spread"> disaccordo tra i modelli</label>
       <label><input type="checkbox" id="chk-prec"> precipitazione oraria (miscela)</label>
+      <div id="blocco-fen">
+        <label><input type="checkbox" id="chk-fen" checked> gelicidio, granuli e lame calde</label>
+        <div class="modelli-col" id="leg-fen"></div>
+        <div class="nota" id="nota-fen">Dal profilo verticale dei modelli, corretto vicino al suolo con i laghi d'aria fredda misurati dalle stazioni. Solo dove precipita.</div>
+      </div>
       <div id="blocco-vento">
         <label><input type="checkbox" id="chk-ventoneve"> effetto del vento sulla neve fresca</label>
         <div id="leg-ventoneve" style="display:none">
@@ -118,7 +123,7 @@
     <div class="blocco">
       <h2>Località</h2>
       <table class="ver" id="localita"></table>
-      <div class="nota">Limite (miscela) e cosa cade alla quota del paese nell'ora scelta; neve fresca tra adesso e l'ora scelta.</div>
+      <div class="nota">Limite (miscela) e cosa cade alla quota del paese nell'ora scelta (⚠ = colonna vicina a 0 °C, limite molto incerto); neve fresca accumulata.</div>
     </div>
 
     <div class="blocco">
@@ -197,6 +202,9 @@
         for (var k = i0 + 1; k <= i1; k++) c += l.cm_ora[k] || 0; }
       if (L === null || L === undefined) return "";
       var cosa = p === null || p < 0.2 ? "–" : (L <= l.quota ? "neve" : (L - l.quota < 150 ? "mista" : "pioggia"));
+      var fz = l.fen ? l.fen[h] : 0;
+      if (fz >= 2) cosa = "<b style='color:rgb(" + neve.coloriFenomeni[fz].join(",") + ")'>" + ({2: "neve fusa", 3: "gelicidio", 4: "gelicidio/granuli", 5: "granuli"})[fz] + "</b>";
+      else if (fz === 1 && cosa !== "–") cosa += " ⚠";
       var tc = c === null || c === undefined || c < 0.2 ? "–" : c < 1 ? "tracce" : Math.round(c) + " cm";
       return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m</td><td>" + cosa + "</td><td>" + tc + "</td></tr>";
     }).join("");
@@ -244,6 +252,12 @@
   interruttore("chk-migliore", neve.migliore);
   interruttore("chk-spread", neve.disaccordo);
   interruttore("chk-prec", neve.precipitazione);
+  if (neve.fenomeni) {
+    neve.fenomeni.addTo(map);
+    interruttore("chk-fen", neve.fenomeni);
+    $("leg-fen").innerHTML = Object.keys(neve.nomiFenomeni).map(function (k) {
+      return "<span class='q' style='background:rgb(" + neve.coloriFenomeni[k].join(",") + ")'></span><span>" + neve.nomiFenomeni[k] + "</span>"; }).join("");
+  } else $("blocco-fen").style.display = "none";
   if (neve.ventoNeve) {
     interruttore("chk-ventoneve", neve.ventoNeve);
     $("chk-ventoneve").addEventListener("change", function () { $("leg-ventoneve").style.display = $("chk-ventoneve").checked ? "" : "none"; });
@@ -269,6 +283,10 @@
     h += "<tr><td><b>Limite neve</b> (" + (sel.options[sel.selectedIndex].text.split(" (")[0]) + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
     if (zt === zt && Lf === Lf) h += "<tr><td colspan=2>" + (zt >= Lf ? "neve al suolo: terreno " + m(zt - Lf) + " sopra il limite" : "pioggia al suolo: limite " + m(Lf - zt) + " sopra il terreno") + "</td></tr>";
     if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;di cui omotermia</td><td>−" + m(v.omo) + "</td></tr>";
+    var fz = neve.fenomenoPunto(punto.lat, punto.lng);
+    if (fz) h += "<tr><td colspan=2><b style='color:rgb(" + neve.coloriFenomeni[fz.cat].join(",") + ")'>⚠ " + fz.nome + "</b>" +
+      (fz.naso_t !== null ? "<br>lama calda " + (fz.naso_t > 0 ? "+" : "") + fz.naso_t.toFixed(1).replace(".", ",") + " °C a " + fz.naso_z + " m" : "") +
+      (fz.t_fondo !== null ? "<br>temperatura al fondovalle " + fz.t_fondo.toFixed(1).replace(".", ",") + " °C" : "") + "</td></tr>";
     if (v.prec === v.prec) h += "<tr><td>Precipitazione nell'ora</td><td>" + v.prec.toFixed(1).replace(".", ",") + " mm</td></tr>";
     if (zt === zt) { var c = neve.cm(punto.lat, punto.lng), iv = neve.intervalloCm();
       var fv = neve.fattoreVento(punto.lat, punto.lng);
