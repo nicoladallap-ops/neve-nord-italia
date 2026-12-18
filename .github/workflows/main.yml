@@ -2,7 +2,9 @@ name: Aggiorna limite neve
 
 on:
   schedule:
-    - cron: "5 2-23/3 * * *"
+    - cron: "5 2-23/3 * * *"   # ogni 3 ore: 00, 03, 06 ... 21 ora italiana d'inverno (in estate: "5 1-22/3 * * *")
+  workflow_dispatch:             # pulsante "Run workflow" per lanciarlo a mano
+
 permissions:
   contents: write
   pages: write
