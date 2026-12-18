@@ -713,6 +713,10 @@ def esegui(cartella=".", apri=True):
     if fen is None:
         print("  nessun modello con il profilo verticale disponibile")
     else:
+        fi = fen["info"]
+        if fi["stazioni"]:
+            print(f"  profilo corretto con {fi['stazioni']} stazioni: celle con lama calda sopra uno strato freddo adesso "
+                  f"{fi['lame_modelli']} secondo i modelli, {fi['lame_corrette']} dopo la correzione")
         futuro = [h for h, t in enumerate(ore) if t >= t0]
         for k_, nome in ((3, "gelicidio"), (4, "gelicidio e granuli"), (5, "granuli di ghiaccio"), (2, "neve parzialmente fusa"),
                          (1, "colonna vicina a 0 °C")):
@@ -840,6 +844,8 @@ def fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill,
     cella_s = (np.clip(np.round((g["lat_n"] - lat_s) / g["dlat"]), 0, ny - 1).astype(int) * nx +
                np.clip(np.round((lon_s - g["lon0"]) / g["dlon"]), 0, nx - 1).astype(int)) if len(stazioni) else np.zeros(0, int)
 
+    z_staz = np.array([s_["quota"] for s_ in stazioni], float)
+
     def alla_quota(prof, z):
         col = prof[:, cella_s]
         return np.array([np.interp(z[j], PR.QUOTE, np.nan_to_num(col[:, j], nan=0)) if np.isfinite(col[:, j]).any() else np.nan
@@ -849,7 +855,8 @@ def fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill,
     naso_t = np.full((nore, ny, nx), np.nan, np.float32)
     naso_z = np.full((nore, ny, nx), np.nan, np.float32)
     t_fondo = np.full((nore, ny, nx), np.nan, np.float32)
-    lago0 = np.zeros(ny * nx, np.float32)
+    corr0 = corr0_w = None
+    info = {"stazioni": 0, "lame_modelli": 0, "lame_corrette": 0}
     k_t0 = ore.index(t0)
     pos = [ids.index(i) for i in con_profilo]
     for h, t in enumerate(ore):
@@ -871,19 +878,31 @@ def fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill,
         sw = W.sum(0)
         T = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili))).sum(0) / np.maximum(sw, 1e-9), np.nan)
         TW = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili_w))).sum(0) / np.maximum(sw, 1e-9), np.nan)
-        # laghi d'aria fredda: osservati nelle ore passate, poi si attenuano
+        # correzione con le stazioni (tutte le quote): misurata nelle ore passate, poi si attenua
+        if h == k_t0:
+            _, nt0, _, _, _ = PR.classifica(T, TW, fondo, np.full(fondo.size, 9.0))
+            info["lame_modelli"] = int(np.isfinite(nt0).sum())
         if t <= t0 and t in ore_oss and len(stazioni):
-            lago = PR.lago_freddo(stazioni, A["T"][ore_oss.index(t)], T, alla_quota, fondo, xy_c, xy_s, tpi)
+            k_ = ore_oss.index(t)
+            ct, n_ = PR.correzione_stazioni(T, A["T"][k_], z_staz, alla_quota, xy_c, xy_s)
+            tw_oss = np.where(np.isfinite(A["TW"][k_]), A["TW"][k_], np.nan)
+            cw, _ = PR.correzione_stazioni(TW, tw_oss, z_staz, alla_quota, xy_c, xy_s)
+            cw = np.where(np.abs(cw) > 0, cw, ct)
             if h == k_t0:
-                lago0 = lago
+                corr0, corr0_w, info["stazioni"] = ct, cw, n_
+        elif corr0 is not None:
+            dec = np.exp(-max(0.0, (t - t0).total_seconds() / 3600) / PR.TAU_CORR)
+            ct, cw = corr0 * dec, corr0_w * dec
         else:
-            lago = lago0 * np.exp(-max(0.0, (t - t0).total_seconds() / 3600) / PR.TAU_LAGO)
-        peso_z = np.clip(1 - (PR.QUOTE[:, None] - fondo[None, :]) / PR.SPESSORE_LAGO, 0, 1)
-        T = T + lago[None, :] * peso_z
-        TW = TW + lago[None, :] * peso_z
+            ct = cw = 0.0
+        T = T + ct
+        TW = TW + cw
+        if h == k_t0:
+            _, nt1, _, _, _ = PR.classifica(T, TW, fondo, np.full(fondo.size, 9.0))
+            info["lame_corrette"] = int(np.isfinite(nt1).sum())
         c_, nt, nz, tf, _ = PR.classifica(T, TW, fondo, prec_m[h].ravel())
         cat[h], naso_t[h], naso_z[h], t_fondo[h] = c_.reshape(ny, nx), nt.reshape(ny, nx), nz.reshape(ny, nx), tf.reshape(ny, nx)
-    return {"cat": cat, "naso_t": naso_t, "naso_z": naso_z, "t_fondo": t_fondo, "modelli": con_profilo}
+    return {"cat": cat, "naso_t": naso_t, "naso_z": naso_z, "t_fondo": t_fondo, "modelli": con_profilo, "info": info}
 
 
 def salva_verifica_pluviometri(ver, t0):

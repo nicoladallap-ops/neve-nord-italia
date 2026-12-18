@@ -20,8 +20,12 @@ import numpy as np
 
 QUOTE = np.arange(0.0, 3501.0, 100.0)       # quote del profilo ricostruito (m)
 G = 9.81
-SPESSORE_LAGO = 300.0                       # spessore dello strato corretto con le stazioni (m)
-TAU_LAGO = 12.0                             # ore: il lago d'aria fredda osservato si attenua nella previsione
+# correzione del profilo con le stazioni: ogni stazione corregge il profilo dei modelli attorno alla sua
+# quota (circa +-250 m) e nel raggio di circa 20 km; nelle ore future la correzione si attenua
+RAGGIO_KM = 20.0
+SPESSORE_M = 250.0
+PESO_PRIOR = 0.5                            # con poche stazioni vicine la correzione resta parziale
+TAU_CORR = 8.0                              # ore
 PREC_MIN = 0.2                              # mm/h: sotto, nessuna categoria
 NOMI = {0: "", 1: "colonna vicina a 0 °C", 2: "neve parzialmente fusa (lama calda debole)",
         3: "pioggia che gela (gelicidio)", 4: "gelicidio misto a granuli di ghiaccio", 5: "granuli di ghiaccio"}
@@ -55,22 +59,29 @@ def profilo_su_quote(t_liv, z_liv, t_sup, z_sup):
     return out
 
 
-def lago_freddo(stazioni, T_oss, prof, campiona_quota, fondo, xy_c, xy_s, tpi, raggio=15.0):
-    """Quanto le stazioni di fondovalle sono piu' fredde del profilo dei modelli alla loro quota:
-    campo (<= 0) sulle celle vicine, solo dove la stazione e' vicina alla quota del fondovalle."""
-    if not len(stazioni):
-        return np.zeros(fondo.size, np.float32)
-    z = np.array([s["quota"] for s in stazioni], float)
-    tm = campiona_quota(prof, z)                                    # profilo del modello alla quota della stazione
-    a = np.minimum(T_oss - tm, 0.0)
-    ok = np.isfinite(a) & (tpi < 30)
+def correzione_stazioni(prof, oss, z_s, alla_quota, xy_c, xy_s):
+    """Correzione del profilo [quota, cella] con le stazioni: in ogni cella e a ogni quota, media pesata
+    di (osservato - modello) delle stazioni vicine in orizzontale e in quota. Corregge sia le lame
+    calde che i modelli inventano o esagerano (stazioni in quota piu' fredde del modello) sia i laghi
+    d'aria fredda che i modelli perdono (stazioni di fondovalle piu' fredde), e fa comparire le
+    inversioni che le stazioni vedono e i modelli no. Restituisce (correzione, n. stazioni usate)."""
+    if not len(z_s):
+        return np.zeros_like(prof), 0
+    a = oss - alla_quota(prof, z_s)
+    ok = np.isfinite(a)
     if not ok.any():
-        return np.zeros(fondo.size, np.float32)
-    d2 = ((xy_c[:, None, :] - xy_s[None, ok, :]) ** 2).sum(-1)
-    vicino = np.abs(z[ok][None, :] - fondo[:, None]) < 250
-    K = np.exp(-d2 / raggio ** 2) * vicino
-    s = K.sum(1)
-    return np.where(s > 0.05, (K @ a[ok]) / np.maximum(s, 1e-6) * np.minimum(1, s / 0.5), 0.0).astype(np.float32)
+        return np.zeros_like(prof), 0
+    a, z, xs = a[ok], z_s[ok], xy_s[ok]
+    d2 = ((xy_c[:, None, :] - xs[None, :, :]) ** 2).sum(-1)
+    Kh = np.exp(-d2 / RAGGIO_KM ** 2).astype(np.float32)
+    Kh[d2 > (3 * RAGGIO_KM) ** 2] = 0
+    out = np.zeros_like(prof)
+    for k, H in enumerate(QUOTE):
+        kv = np.exp(-((H - z) / SPESSORE_M) ** 2).astype(np.float32)
+        num = Kh @ (kv * a)
+        den = Kh @ kv
+        out[k] = num / (den + PESO_PRIOR)
+    return out, int(ok.sum())
 
 
 def classifica(T, TW, fondo, P):
