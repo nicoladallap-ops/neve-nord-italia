@@ -1,0 +1,50 @@
+name: Aggiorna limite neve
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"      # ogni 2 ore, ai :17 (ora UTC)
+  workflow_dispatch:             # pulsante "Run workflow" per lanciarlo a mano
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: aggiorna
+  cancel-in-progress: false
+
+jobs:
+  calcolo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: github-pages
+      url: ${{ steps.pubblica.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Terreno (scaricato solo la prima volta)
+        uses: actions/cache@v4
+        with:
+          path: dem/dem_veneto_taa_160m.npz
+          key: dem-v1
+      - name: Calcolo
+        run: python aggiorna_sito.py
+      - name: Salva la memoria delle stazioni
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git add stazioni/rappresentativita.csv stazioni/anagrafica_*.csv 2>/dev/null || true
+          git commit -m "memoria stazioni $(date -u +%Y-%m-%dT%H:%M)" || echo "niente da salvare"
+          git push || echo "salvataggio non riuscito"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: sito
+      - id: pubblica
+        uses: actions/deploy-pages@v4
