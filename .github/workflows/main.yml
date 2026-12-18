@@ -42,6 +42,7 @@ jobs:
           for f in stazioni/rappresentativita.csv stazioni/anagrafica_*.csv stazioni/verifica_pluviometri.csv; do
             [ -f "$f" ] && git add "$f"
           done
+          git add -A -- ':(glob)stazioni/osservazioni/meteo4_*.csv' || true
           git commit -m "memoria stazioni $(date -u +%Y-%m-%dT%H:%M)" || echo "niente da salvare"
           git push || echo "salvataggio non riuscito"
       - uses: actions/configure-pages@v5
