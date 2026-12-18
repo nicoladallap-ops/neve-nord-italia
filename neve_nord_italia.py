@@ -360,6 +360,34 @@ def taratura_omotermia(ter, ore, t0, misto, prec, stazioni, libera, tpi, A, ore_
     return base, info
 
 
+def controllo_qualita(stazioni, A, scarto_max=5.0):
+    """Toglie le temperature piu' lontane di 5 °C dalla mediana delle vicine (entro 25 km e 300 m di
+    dislivello, riportate alla stessa quota): sensori guasti, schermi al sole, orari sbagliati."""
+    n = len(stazioni)
+    if n < 4:
+        return A, 0
+    from scipy.spatial import cKDTree
+    xy = km([s_["lat"] for s_ in stazioni], [s_["lon"] for s_ in stazioni])
+    z = np.array([s_["quota"] for s_ in stazioni], float)
+    vicine = cKDTree(xy).query_ball_point(xy, 25.0)
+    T = A["T"].copy()
+    tolti = 0
+    for j in range(n):
+        vv = [i for i in vicine[j] if i != j and abs(z[i] - z[j]) <= 300]
+        if len(vv) < 3:
+            continue
+        rif = T[:, vv] + 0.0065 * (z[vv] - z[j])[None, :]
+        with np.errstate(all="ignore"):
+            med = np.nanmedian(rif, axis=1)
+            cnt = np.isfinite(rif).sum(axis=1)
+        cattivo = (cnt >= 3) & np.isfinite(A["T"][:, j]) & (np.abs(A["T"][:, j] - med) > scarto_max)
+        tolti += int(cattivo.sum())
+        for k in ("T", "TW", "UR"):
+            if k in A:
+                A[k][cattivo, j] = np.nan
+    return A, tolti
+
+
 # ------------------------------------------------------------------ stazioni di libera atmosfera
 def stazioni_libere(stazioni, T, tpi, file_memoria):
     """Residuo di ogni stazione rispetto alle vicine (entro 25 km, dislivello entro 250 m, riportate
@@ -380,7 +408,7 @@ def stazioni_libere(stazioni, T, tpi, file_memoria):
         rif = T[:, vv] + 0.0065 * (z[vv] - z[j])[None, :]
         med = np.nanmedian(rif, axis=1) if np.isfinite(rif).any() else np.full(T.shape[0], np.nan)
         r = T[:, j] - med
-        if np.isfinite(r).sum() >= 3:
+        if np.isfinite(r).sum() >= 1:        # anche una sola ora (stazioni con poche letture, es. Meteo4)
             residuo[j] = np.nanmean(r)
     # media mobile tra un'esecuzione e l'altra
     memoria = {}
@@ -535,6 +563,9 @@ def esegui(cartella=".", apri=True):
     print("\n3) Stazioni")
     ore_oss = [t0 - timedelta(hours=h) for h in range(ORE_OSSERVAZIONI - 1, -1, -1)]
     stazioni, A = D.tutte_le_stazioni(ore_oss)
+    A, scartati = controllo_qualita(stazioni, A)
+    if scartati:
+        print(f"  controllo di qualità: scartati {scartati} valori di temperatura troppo diversi dalle stazioni vicine")
     tpi = tpi_stazioni(ter, stazioni)
     libera, residuo = stazioni_libere(stazioni, A["T"], tpi, os.path.join(D.CARTELLA_STAZIONI, "rappresentativita.csv"))
     print(f"  {len(stazioni)} stazioni, {int(libera.sum())} di libera atmosfera")
@@ -833,7 +864,7 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
         "sottotitolo": f"Veneto e Trentino-Alto Adige · elaborato {ora_testo(datetime.now(timezone.utc))}",
         "crediti": "Modelli: DWD (ICON-D2, ICON-D2-RUC), MeteoSvizzera (ICON-CH1), ItaliaMeteo-ARPAE (ICON-2I), "
                    "Météo-France (AROME), GeoSphere Austria (C-LAEF), via Open-Meteo dove indicato. Stazioni: Meteotrentino, "
-                   "Provincia di Bolzano (CC0), ARPAV (CC BY 4.0). Terreno: Copernicus DEM, tasselli Terrarium (AWS). "
+                   "Provincia di Bolzano (CC0), ARPAV (CC BY 4.0), rete Meteo4 (meteo4.com). Terreno: Copernicus DEM, tasselli Terrarium (AWS). "
                    "Elaborazione sperimentale, non un servizio ufficiale.",
         "localita": [{"nome": r["nome"], "lat": r["lat"], "lon": r["lon"], "quota": r["quota"],
                       "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"]),

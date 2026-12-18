@@ -436,6 +436,74 @@ def stazioni_arpav(ore_indietro=23):
     return list(stazioni.values()), oss
 
 
+# ================================================================== rete Meteo4 (stazioni amatoriali)
+# La stessa fonte della mappa Meteo4: l'ultima lettura di ogni stazione della rete. Le stazioni ARPAV
+# presenti nella rete sono doppioni (le prendiamo gia' da ARPAV con le ultime 24 ore) e si saltano.
+# Non c'e' storico: ogni esecuzione salva la lettura del momento e l'archivio si allunga di volta in volta.
+METEO4_URL = ["https://www.meteo4.com/stazioni/rete/MappaLeaflet/online_json.json",
+              "https://meteo4-proxy.paolo-pao71.workers.dev/"]          # copia della mappa Meteo4, se il sito e' lento
+
+
+def _meteo4_json():
+    ultimo = None
+    for url in METEO4_URL:
+        try:
+            r = session.get(url, timeout=90)
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as err:
+            ultimo = err
+    raise RuntimeError(f"rete Meteo4 non raggiungibile ({type(ultimo).__name__})")
+
+
+def stazioni_meteo4():
+    dati = _meteo4_json()
+    adesso = datetime.now(timezone.utc)
+    stazioni, oss = [], {}
+    for s in dati.get("rete") or []:
+        if not isinstance(s, dict):
+            continue
+        testo = f"{s.get('Strumentazione', '')} {s.get('Paese', '')}"
+        if "arpav" in testo.lower():
+            continue
+        lat, lon = _numero(str(s.get("Lat"))), _numero(str(s.get("Long")))
+        z = _numero(str(s.get("Altezza")))
+        if lat is None or lon is None or z is None:
+            continue
+        if not (BBOX[0] - MARGINE <= lon <= BBOX[1] + MARGINE and BBOX[2] - MARGINE <= lat <= BBOX[3] + MARGINE):
+            continue
+        codice = str(s.get("ID", "")).strip()
+        if not codice:
+            continue
+        nome = str(s.get("Paese") or codice)
+        if s.get("Provincia"):
+            nome += f" ({s['Provincia']})"
+        stazioni.append({"rete": "Meteo4", "codice": codice, "nome": nome, "lat": lat, "lon": lon, "quota": z})
+        try:
+            t = datetime.strptime(f"{s.get('Giorno')} {str(s.get('Ora')).replace(':', '.')}", "%d/%m/%y %H.%M")
+            t = t.replace(tzinfo=TZ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if adesso - t > timedelta(minutes=45) or t > adesso + timedelta(minutes=10):
+            continue                                               # lettura vecchia o con l'ora sbagliata
+        for chiave, var in (("T", "T"), ("UR", "UR")):
+            v = _numero(str(s.get(chiave)))
+            if v is not None and LIMITI_VAR[var][0] <= v <= LIMITI_VAR[var][1]:
+                oss.setdefault(codice, {}).setdefault(var, {})[t] = min(v, 100.0) if var == "UR" else v
+    return stazioni, oss
+
+
+def pulisci_archivio(rete, giorni=3):
+    """Toglie i file d'archivio di una rete piu' vecchi di qualche giorno."""
+    sigla = {"Meteotrentino": "mt", "Alto Adige": "bz", "ARPAV": "arpav"}.get(rete, rete.lower())
+    cartella = os.path.join(CARTELLA_STAZIONI, "osservazioni")
+    limite = (datetime.now(timezone.utc) - timedelta(days=giorni)).strftime("%Y-%m-%d")
+    if os.path.isdir(cartella):
+        for f in os.listdir(cartella):
+            if f.startswith(sigla + "_") and f.endswith(".csv") and f[len(sigla) + 1:-4] < limite:
+                os.remove(os.path.join(cartella, f))
+
+
 # ================================================================== archivio delle osservazioni
 def _file_oss(rete, giorno):
     sigla = {"Meteotrentino": "mt", "Alto Adige": "bz", "ARPAV": "arpav"}.get(rete, rete.lower())
@@ -562,6 +630,24 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
         osservate.update({("ARPAV", c): o for c, o in oss.items()})
     except Exception as err:
         print(f"  ARPAV non disponibile ({err})")
+    # rete Meteo4 (solo la lettura del momento: lo storico si costruisce esecuzione dopo esecuzione)
+    try:
+        m4, nuove = stazioni_meteo4() if t1 > adesso - timedelta(hours=1) else ([], {})
+        if m4:
+            _salva_anagrafica("Meteo4", m4)
+        else:
+            m4 = _anagrafica_salvata("Meteo4")
+        salva_osservazioni("Meteo4", nuove)
+        pulisci_archivio("Meteo4")
+        oss = carica_archivio("Meteo4", t0, t1)
+        for c, o in nuove.items():
+            for var, serie in o.items():
+                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
+        print(f"  Meteo4: {len(m4)} stazioni, {len(nuove)} con una lettura recente")
+        stazioni += m4
+        osservate.update({("Meteo4", c): o for c, o in oss.items()})
+    except Exception as err:
+        print(f"  Meteo4 non disponibile ({type(err).__name__})")
     # griglia ora x stazione
     no, ns = len(ore), len(stazioni)
     A = {k: np.full((no, ns), np.nan) for k in ("T", "UR", "P", "TW")}
@@ -571,7 +657,7 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
             if t > adesso:
                 break
             for var in ("T", "UR"):
-                v = valore_ora(o.get(var), t)
+                v = valore_ora(o.get(var), t, 25 if s["rete"] == "Meteo4" else 10)
                 if v is not None:
                     A[var][h, j] = v
             v = somma_ora(o.get("P"), t)
