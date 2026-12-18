@@ -49,7 +49,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: sito
-            - id: pubblica
+      - id: pubblica
         uses: actions/deploy-pages@v4
         continue-on-error: true
       - name: Attesa prima di riprovare
