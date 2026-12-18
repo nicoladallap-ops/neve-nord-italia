@@ -80,6 +80,8 @@
     this.omo = u8(C.omo);
     this.prec = u8(C.prec);
     this.spread = u8(C.spread);
+    this.incertezza = u8(C.incertezza);
+    this.soglie = D.affidabilita || {alta: 120, media: 250};
     this.migliore = u8(C.migliore);
     this.pesi = {};
     if (C.pesi) Object.keys(C.pesi).forEach(function (m) { self.pesi[m] = u8(C.pesi[m]); });
@@ -471,6 +473,13 @@
       var q = 3 * Math.min(255, Math.round(s * 20 / 600 * 255));     // 0..600 m
       out[0] = LUT_S[q]; out[1] = LUT_S[q + 1]; out[2] = LUT_S[q + 2]; out[3] = s * 20 < 50 ? 0 : 255; return true;
     });
+    // affidabilita' del limite: colorate solo le zone meno affidabili (media gialla, bassa arancio)
+    var lvAffidabilita = celle("incertezza", function (i, out) {
+      var u = dati.incertezza ? dati.incertezza[stato.ora * dati.N + i] : 255;
+      if (u === 255 || u * 10 <= dati.soglie.alta) return false;
+      var bassa = u * 10 > dati.soglie.media;
+      out[0] = bassa ? 217 : 242; out[1] = bassa ? 72 : 201; out[2] = bassa ? 15 : 76; out[3] = bassa ? 215 : 150; return true;
+    });
     var LUT_P = rampa(["#d7f0fb", "#8fd0f0", "#3fa3db", "#1f6fb5", "#36318f", "#7b2a8c"]);
     var lvPrec = celle("prec", function (i, out) {
       var p = dati.prec ? dati.prec[stato.ora * dati.N + i] : 255;
@@ -521,11 +530,11 @@
 
     // ------------------------------------------------ interfaccia pubblica
     var api = {
-      livello: livello, migliore: lvMigliore, disaccordo: lvSpread, precipitazione: lvPrec, stazioni: gruppoStazioni, dati: dati,
+      livello: livello, migliore: lvMigliore, disaccordo: lvSpread, affidabilita: lvAffidabilita, precipitazione: lvPrec, stazioni: gruppoStazioni, dati: dati,
       ora: function (o) {
         if (o === undefined) return stato.ora;
         stato.ora = Math.max(0, Math.min(dati.nore - 1, o));
-        ridipingi(); [lvMigliore, lvSpread, lvPrec, lvVentoNeve, lvFrecce, lvFenomeni].forEach(function (l) { if (l && map.hasLayer(l)) l._aggiorna(); });
+        ridipingi(); [lvMigliore, lvSpread, lvAffidabilita, lvPrec, lvVentoNeve, lvFrecce, lvFenomeni].forEach(function (l) { if (l && map.hasLayer(l)) l._aggiorna(); });
         aggiornaStazioni();
       },
       fonte: function (f) { if (f === undefined) return stato.fonte; stato.fonte = f; ridipingi(); },
@@ -554,7 +563,7 @@
       linea: function (b) { stato.linea = !!b; ridipingi(); },
       opacita: function (o) { stato.opacita = o; livello.setOpacity(o); },
       fonteQuote: function () { return stato.fonteQuote; },
-      aggiornaCelle: function () { [lvMigliore, lvSpread, lvPrec].forEach(function (l) { if (map.hasLayer(l)) l._aggiorna(); }); },
+      aggiornaCelle: function () { [lvMigliore, lvSpread, lvAffidabilita, lvPrec].forEach(function (l) { if (map.hasLayer(l)) l._aggiorna(); }); },
       // tutti i valori in un punto, per il riquadro informativo
       valori: function (lat, lon) {
         var gg = dati.gxy(lat, lon), out = {limiti: {}, pesi: {}};
@@ -563,6 +572,7 @@
         out.omo = dati.campo(dati.omo, stato.ora, gg[0], gg[1], 10);
         out.prec = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
         out.spread = dati.campo(dati.spread, stato.ora, gg[0], gg[1], 20);
+        out.incertezza = dati.incertezza ? dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10) : NaN;
         var x = Math.round(gg[0]), y = Math.round(gg[1]);
         if (x >= 0 && y >= 0 && x < dati.nx && y < dati.ny && dati.migliore) {
           var b = dati.migliore[stato.ora * dati.N + y * dati.nx + x];
@@ -577,7 +587,8 @@
         out.quotaDEM = dati.quotaDEM(lat, lon);
         return out;
       },
-      quotaTerreno: quotaTerreno
+      quotaTerreno: quotaTerreno,
+      classeAffidabilita: function (u) { return u <= dati.soglie.alta ? "alta" : u <= dati.soglie.media ? "media" : "bassa"; }
     };
     // ---------------------------------------------------------------- cursore: quota del punto e limite
     function quotaTerreno(lat, lon) {
@@ -599,6 +610,7 @@
     cur.style.display = "none";
     var attesa = null, ultimo = null;
     function mm(x) { return Math.round(x / 10) * 10 + " m"; }
+    function classeAffidabilita(u) { return u <= dati.soglie.alta ? "alta" : u <= dati.soglie.media ? "media" : "bassa"; }
     function testoCm(c) { return c < 0.2 ? "0 cm" : c < 1 ? "tracce" : Math.round(c) + " cm"; }
     function mostraCursore() {
       attesa = null;
@@ -611,6 +623,10 @@
       if (stato.fonte === "misto") {
         var o = dati.campo(dati.omo, stato.ora, gg[0], gg[1], 10);
         if (o === o && o >= 20) h += " <span class='n'>(omotermia −" + mm(o) + ")</span>";
+      }
+      if (stato.fonte === "misto" && dati.incertezza) {
+        var u = dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10);
+        if (u === u) h += " <span class='n'>· affidabilità " + classeAffidabilita(u) + " (± " + mm(u) + ")</span>";
       }
       var d = z - Lm;
       h += "<br>" + (d >= 0 ? "neve: " + mm(d) + " sopra il limite" : "pioggia: " + mm(-d) + " sotto il limite");
@@ -651,5 +667,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.5"};
+  global.NeveNordItalia = {crea: crea, versione: "1.6"};
 })(window);

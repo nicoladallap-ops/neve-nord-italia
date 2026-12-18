@@ -93,9 +93,13 @@
     <div class="blocco">
       <h2>Altri livelli</h2>
       <label><input type="checkbox" id="chk-staz" checked> stazioni (contorno nero = libera atmosfera)</label>
-      <label><input type="checkbox" id="chk-migliore"> modello migliore per zona</label>
-      <label><input type="checkbox" id="chk-spread"> disaccordo tra i modelli</label>
-      <label><input type="checkbox" id="chk-prec"> precipitazione oraria (miscela)</label>
+      <label><input type="checkbox" id="chk-migliore"> modello che sbaglia meno per zona</label>
+      <label><input type="checkbox" id="chk-aff"> affidabilità del limite</label>
+      <div id="leg-aff" style="display:none">
+        <div class="modelli-col"><span class="q" style="background:#f2c94c"></span><span>media (± 120–250 m)</span><span class="q" style="background:#d9480f"></span><span>bassa (oltre ± 250 m)</span></div>
+        <div class="nota" id="nota-aff">Senza colore: affidabilità alta (entro ± 120 m). Il margine somma l'errore che il RUC ha avuto sulle stazioni nelle ultime ore e lo scarto degli altri modelli dal RUC; dopo la fine del RUC anche quanto i modelli che lo sostituiscono gli si scostavano.</div>
+      </div>
+      <label><input type="checkbox" id="chk-prec"> <span id="txt-prec">precipitazione oraria (miscela)</span></label>
       <div id="blocco-fen">
         <label><input type="checkbox" id="chk-fen" checked> gelicidio, granuli e lame calde</label>
         <div class="modelli-col" id="leg-fen"></div>
@@ -123,7 +127,7 @@
     <div class="blocco">
       <h2>Località</h2>
       <table class="ver" id="localita"></table>
-      <div class="nota">Limite (miscela) e cosa cade alla quota del paese nell'ora scelta (⚠ = colonna vicina a 0 °C, limite molto incerto); neve fresca accumulata.</div>
+      <div class="nota"><span id="txt-loc">Limite (miscela)</span> e cosa cade alla quota del paese nell'ora scelta (⚠ = colonna vicina a 0 °C, limite molto incerto); ± = margine del limite (grigio: affidabilità alta, giallo: media, arancio: bassa); neve fresca accumulata.</div>
     </div>
 
     <div class="blocco">
@@ -164,8 +168,14 @@
   $("sottotitolo").textContent = D.sottotitolo || "";
   $("crediti").innerHTML = D.crediti || "";
   var sel = $("fonte");
-  [["misto", "Miscela pesata dei modelli, con omotermia (consigliata)"], ["migliore", "Modello migliore in ogni zona"]].concat(
-    D.modelli.map(function (m) { return [m.id, m.nome + " (corsa " + m.corsa_testo + ")"]; })).forEach(function (o) {
+  var BASE = D.base || {modo: "miscela"}, RUC = BASE.modo === "ruc";
+  if (RUC) {
+    $("txt-prec").textContent = "precipitazione oraria (" + BASE.nome + ")";
+    $("txt-loc").textContent = "Limite (" + BASE.nome + " corretto)";
+  }
+  [["misto", RUC ? BASE.nome + " corretto con stazioni e omotermia (consigliato)" : "Miscela pesata dei modelli, con omotermia (consigliata)"],
+   ["migliore", "Modello che sbaglia meno in ogni zona"]].concat(
+    D.modelli.map(function (m) { return [m.id, m.nome + (m.sfidante ? " – sfidante" : "") + " (corsa " + m.corsa_testo + ")"]; })).forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
   });
   // legenda della distanza dal limite
@@ -177,11 +187,11 @@
   // verifica
   var V = D.verifica || {};
   $("ver-nota").textContent = V.nota || "";
-  $("ver").innerHTML = "<tr><th>modello</th><th>errore medio</th><th>errore tipico</th><th>peso</th></tr>" +
+  $("ver").innerHTML = "<tr><th>modello</th><th>errore medio</th><th>errore tipico</th><th>" + (RUC ? "peso nella mappa" : "peso") + "</th></tr>" +
     D.modelli.map(function (m) {
       var v = (V.modelli || {})[m.id] || {};
       function g(x) { return x === undefined || x === null ? "–" : (x > 0 ? "+" : "") + x.toFixed(1).replace(".", ",") + " °C"; }
-      return "<tr><td><span class='q' style='background:" + m.colore + "'></span> " + m.nome + "</td><td>" + g(v.bias) + "</td><td>" +
+      return "<tr><td><span class='q' style='background:" + m.colore + "'></span> " + m.nome + (m.sfidante ? " <i>(sfidante)</i>" : "") + "</td><td>" + g(v.bias) + "</td><td>" +
         (v.rmse === undefined || v.rmse === null ? "–" : v.rmse.toFixed(1).replace(".", ",") + " °C") + "</td><td>" + (v.peso === undefined ? "–" : v.peso + "%") + "</td></tr>";
     }).join("");
 
@@ -206,7 +216,9 @@
       if (fz >= 2) cosa = "<b style='color:rgb(" + neve.coloriFenomeni[fz].join(",") + ")'>" + ({2: "neve fusa", 3: "gelicidio", 4: "gelicidio/granuli", 5: "granuli"})[fz] + "</b>";
       else if (fz === 1 && cosa !== "–") cosa += " ⚠";
       var tc = c === null || c === undefined || c < 0.2 ? "–" : c < 1 ? "tracce" : Math.round(c) + " cm";
-      return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m</td><td>" + cosa + "</td><td>" + tc + "</td></tr>";
+      var u = l.incertezza ? l.incertezza[h] : null;
+      var pm = u === null || u === undefined ? "" : " <span style='color:" + (u <= D.affidabilita.alta ? "#7d7c77" : u <= D.affidabilita.media ? "#b8860b" : "#d9480f") + "'>±" + Math.round(u / 10) * 10 + "</span>";
+      return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m" + pm + "</td><td>" + cosa + "</td><td>" + tc + "</td></tr>";
     }).join("");
   }
   slider.addEventListener("input", function () { neve.ora(+slider.value); etichette(); aggiornaInfo(); aggiornaLocalita(); if (neve.vista() === "cm") notaCm(); });
@@ -250,7 +262,8 @@
   }
   interruttore("chk-staz", neve.stazioni);
   interruttore("chk-migliore", neve.migliore);
-  interruttore("chk-spread", neve.disaccordo);
+  interruttore("chk-aff", neve.affidabilita);
+  $("chk-aff").addEventListener("change", function () { $("leg-aff").style.display = this.checked ? "" : "none"; });
   interruttore("chk-prec", neve.precipitazione);
   if (neve.fenomeni) {
     neve.fenomeni.addTo(map);
@@ -292,13 +305,14 @@
       var fv = neve.fattoreVento(punto.lat, punto.lng);
       if (Math.abs(fv - 1) >= 0.08) h += "<tr><td>Effetto del vento sulla neve</td><td>" + (fv > 1 ? "+" : "−") + Math.round(Math.abs(fv - 1) * 100) + "%</td></tr>";
       if (iv[0] !== iv[1]) h += "<tr><td>Neve fresca (" + iv[0].testo.slice(4) + " → " + iv[1].testo.slice(4) + ")</td><td>" + (c < 0.2 ? "0 cm" : c < 1 ? "tracce" : Math.round(c) + " cm") + "</td></tr>"; }
-    if (v.spread === v.spread) h += "<tr><td>Disaccordo tra i modelli</td><td>± " + m(v.spread) + "</td></tr>";
-    if (v.migliore) h += "<tr><td>Modello migliore qui</td><td>" + v.migliore.nome + "</td></tr>";
+    if (fonte === "misto" && v.incertezza === v.incertezza) h += "<tr><td><b>Affidabilità</b></td><td><b>" + neve.classeAffidabilita(v.incertezza) + "</b> (± " + m(v.incertezza) + ")</td></tr>";
+    if (v.spread === v.spread) h += "<tr><td>&nbsp;&nbsp;" + (RUC ? "scarto degli altri modelli" : "disaccordo tra i modelli") + "</td><td>± " + m(v.spread) + "</td></tr>";
+    if (v.migliore) h += "<tr><td>Modello che sbaglia meno qui</td><td>" + v.migliore.nome + "</td></tr>";
     h += "</table><table style='margin-top:6px'>";
     D.modelli.forEach(function (mm) {
       var p = v.pesi[mm.id];
       h += "<tr><td><span class='q' style='background:" + mm.colore + "'></span> " + mm.nome + "</td><td>" + m(v.limiti[mm.id]) +
-           (p !== undefined && p !== 255 ? " · peso " + p + "%" : "") + "</td></tr>";
+           (p !== undefined && p !== 255 && (!RUC || p > 0) ? " · peso " + p + "%" : "") + (mm.sfidante ? " <i>(sfidante)</i>" : "") + "</td></tr>";
     });
     h += "</table>";
     $("info").innerHTML = h;

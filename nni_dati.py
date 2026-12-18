@@ -879,7 +879,7 @@ def griglia_om(m, meta, fs):
     url = f"{S3}/data_spatial/{m['om']}/{rif:%Y/%m/%d/%H%M}Z/{vt:%Y-%m-%dT%H%M}.om"
 
     async def tutto():
-        forma, arr = await _forma_e_quota(fs, url, f"{S3}/data/{m['om']}/static/HSURF.om")
+        forma, arr = await _forma_e_quota(fs, url, f"{S3}/data/{m.get('om_statico', m['om'])}/static/HSURF.om")
         g = OmGrid(meta["crs_wkt"], forma)
         lat, lon = np.asarray(g.latitude), np.asarray(g.longitude)
         if lat.ndim == 1:
@@ -896,8 +896,9 @@ def griglia_om(m, meta, fs):
     lat, lon, fin, hs = _esegui(tutto())
     d = {"lat": lat[fin[0]:fin[1], fin[2]:fin[3]].astype(np.float32),
          "lon": lon[fin[0]:fin[1], fin[2]:fin[3]].astype(np.float32), "hsurf": hs}
-    os.makedirs(CARTELLA_CACHE, exist_ok=True)
-    np.savez_compressed(nome, crs=np.array(meta["crs_wkt"]), finestra=np.array(fin), **d)
+    if np.isfinite(hs).any():                       # senza quota del terreno non si salva: si riprova la volta dopo
+        os.makedirs(CARTELLA_CACHE, exist_ok=True)
+        np.savez_compressed(nome, crs=np.array(meta["crs_wkt"]), finestra=np.array(fin), **d)
     return d, fin
 
 
@@ -1084,7 +1085,8 @@ def scarica_dwd(m, ore, base=DWD_BASE):
     """ICON-D2 o ICON-D2-RUC del DWD: ultima corsa completa per le ore della finestra."""
     g = griglia_icon(base)
     modello = m["dwd"]
-    corse = elenco_corse(base, modello, "T_2M")[::-1][:4]
+    tutte = elenco_corse(base, modello, "T_2M")
+    corse = tutte[::-1][:4]
     corsa = None
     for c in corse:
         inizio = _inizio(c)
@@ -1100,7 +1102,7 @@ def scarica_dwd(m, ore, base=DWD_BASE):
     passi = sorted({p for p in passi} | {max(0, min(passi) - 1)})
     grezzi = _scarica_corsa(base, modello, corsa, passi, DWD_PARAMS, g)
     return {"modello": m, "corsa": inizio, "lat": g["lat"], "lon": g["lon"], "hsurf": g["hsurf"],
-            "ore": _campi_dwd(grezzi, inizio, passi, ore), "mb": None, "_corse": corse, "_corsa": corsa}
+            "ore": _campi_dwd(grezzi, inizio, passi, ore), "mb": None, "_corse": tutte, "_corsa": corsa}
 
 
 # pesi delle corse RUC recenti per le ore future (la piu' nuova conta di piu')

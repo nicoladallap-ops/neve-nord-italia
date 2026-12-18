@@ -26,6 +26,7 @@ RAGGIO_KM = 20.0
 SPESSORE_M = 250.0
 PESO_PRIOR = 0.5                            # con poche stazioni vicine la correzione resta parziale
 TAU_CORR = 8.0                              # ore
+CORR_MAX = 3.0                              # °C: correzione massima del profilo in un punto
 PREC_MIN = 0.2                              # mm/h: sotto, nessuna categoria
 NOMI = {0: "", 1: "colonna vicina a 0 °C", 2: "neve parzialmente fusa (lama calda debole)",
         3: "pioggia che gela (gelicidio)", 4: "gelicidio misto a granuli di ghiaccio", 5: "granuli di ghiaccio"}
@@ -80,7 +81,7 @@ def correzione_stazioni(prof, oss, z_s, alla_quota, xy_c, xy_s):
         kv = np.exp(-((H - z) / SPESSORE_M) ** 2).astype(np.float32)
         num = Kh @ (kv * a)
         den = Kh @ kv
-        out[k] = num / (den + PESO_PRIOR)
+        out[k] = np.clip(num / (den + PESO_PRIOR), -CORR_MAX, CORR_MAX)
     return out, int(ok.sum())
 
 

@@ -1,19 +1,23 @@
 """
-neve_nord_italia.py - limite neve per Veneto e Trentino-Alto Adige da 6 modelli ad alta risoluzione,
-pesati con le stazioni di "libera atmosfera", con la stima dell'omotermia nelle valli.
+neve_nord_italia.py - limite neve per Veneto e Trentino-Alto Adige con il modello ICON-D2-RUC come base,
+corretto con le stazioni di "libera atmosfera" e con la stima dell'omotermia nelle valli; gli altri
+modelli ad alta risoluzione servono da confronto e da riserva.
 
 Cosa fa, in ordine:
   1. scarica i modelli (ICON-D2-RUC e ICON-D2 dal DWD; ICON-CH1, ICON-2I, AROME 2,5 km e C-LAEF dai
-     file a griglia di Open-Meteo) e calcola per ognuno il limite della neve (quota dove il bulbo
-     umido vale +1,3 °C);
-  2. scarica le osservazioni di Meteotrentino, Alto Adige e ARPAV e sceglie le stazioni di libera
-     atmosfera (le piu' calde delle vicine a parita' di quota, fuori dalle conche);
-  3. confronta ogni modello con queste stazioni nelle ultime ore e ricava, zona per zona, quanto
-     pesare ogni modello (piu' sbaglia, meno pesa) e quanto correggerlo;
-  4. mescola i modelli con questi pesi (che tornano uguali allontanandosi nel tempo);
+     file a griglia di Open-Meteo) e calcola per ognuno il limite della neve (quota dove il
+     bulbo umido vale +1,3 °C);
+  2. scarica le osservazioni di Meteotrentino, Alto Adige, ARPAV e della rete Meteo4 e sceglie le
+     stazioni di libera atmosfera (le piu' calde delle vicine a parita' di quota, fuori dalle conche);
+  3. confronta ogni modello con queste stazioni nelle ultime ore (previsioni fatte con lo stesso anticipo);
+  4. prende il limite del RUC finche' arriva (circa +26 ore) e lo corregge con le stazioni, in modo
+     moderato; dopo usa i modelli che nelle ultime ore del RUC gli erano piu' vicini, raccordati senza
+     salti; per ogni punto e ora stima l'affidabilita' (± metri) dall'errore recente del RUC sulle
+     stazioni e dallo scarto degli altri modelli (MODO = "miscela" torna alla media pesata dei modelli);
   5. stima quanto l'omotermia da fusione abbassa ancora il limite nelle valli strette quando
      precipita forte (effetto che i modelli sottostimano);
-  6. scrive la mappa interattiva in uscite/ e i dati per un'eventuale integrazione in Meteo4.
+  6. aggiunge gli effetti del vento sulla neve e i segnali di lame calde e gelicidio;
+  7. scrive la mappa interattiva in uscite/ e i dati per un'eventuale integrazione in Meteo4.
 
 Si usa dal notebook neve_nord_italia.ipynb.
 """
@@ -32,7 +36,7 @@ import nni_vento as V
 
 # ------------------------------------------------------------------ impostazioni
 ORE_INDIETRO = 6          # ore passate confrontate con le stazioni (e mostrate sulla mappa)
-ORE_AVANTI = 24           # ore di previsione
+ORE_AVANTI = 36           # ore di previsione (il RUC arriva a circa +26: poi i modelli piu' vicini al RUC)
 ORE_OSSERVAZIONI = 24     # ore di osservazioni usate per riconoscere le stazioni di libera atmosfera
 TAU_PESI = 12.0           # ore: dopo circa 12 ore i pesi dei modelli tornano quasi uguali
 PESO_MAX = 0.5            # nessun modello puo' pesare piu' della meta'
@@ -40,7 +44,19 @@ PESO_MAX = 0.5            # nessun modello puo' pesare piu' della meta'
 TW_NEVE = 1.3             # bulbo umido (°C) che separa neve e pioggia
 GAMMA_TW = 0.0055         # gradiente del bulbo umido in aria satura (°C/m)
 RAGGIO_PESI_KM = 30.0     # raggio entro cui una stazione influenza i pesi
-CORREZIONE_MAX = 300.0    # correzione massima del limite di un modello con le stazioni (m)
+MODO = "ruc"              # "ruc": il limite e' quello del RUC (corretto con stazioni e omotermia);
+                          # "miscela": media dei modelli pesata con le stazioni
+MODELLO_BASE = "icon_d2_ruc"
+FORZA_CORREZIONE = 0.5    # quanta parte dell'errore a 2 m (stazioni di libera atmosfera) passa al limite
+CORREZIONE_MAX = 150.0    # correzione massima del limite con le stazioni (m)
+TAU_CORREZIONE = 6.0      # ore: la correzione con le stazioni si spegne in circa 6 ore
+VICINANZA_ORE = 6         # dopo la fine del RUC: vicinanza dei modelli al RUC nelle sue ultime 6 ore
+VICINANZA_MIN = 50.0      # m: scarto sotto il quale due modelli contano come "uguali"
+PESO_MAX_DOPO = 0.6       # dopo la fine del RUC nessun modello oltre il 60%
+LISCIA_CELLE = 5          # la vicinanza si misura su zone di circa 10 km
+TAU_RACCORDO = 6.0        # ore: la differenza tra RUC e modelli alla fine del RUC si spegne in ~6 ore
+AFFIDABILITA = (120.0, 250.0)     # ± m: fino a 120 alta, fino a 250 media, oltre bassa
+OMO_MOLTIPLICATORE = (0.5, 1.5)   # quanto le stazioni di fondovalle possono cambiare l'omotermia calcolata
 COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
 TAU_OMOTERMIA = 3.0       # ore: rinnovo dell'aria della valle
 CARTELLA_USCITE = "uscite"
@@ -147,6 +163,16 @@ def derivati(mod, t):
         lim = limite_da_profilo(tw, zz, livelli)
     manca = np.isnan(lim)
     lim[manca] = limite_da_superficie(tw[manca], zz[manca])
+    # senza quota neve ne' profilo: dove precipita, la parte di neve al suolo dice da che parte
+    # del terreno sta il limite (neve: limite sotto la cella; pioggia: sopra)
+    P_, S_ = f.get("precipitation"), f.get("snowfall_water_equivalent")
+    if manca.any() and P_ is not None and S_ is not None:
+        P_, S_ = P_.astype(float), S_.astype(float)
+        bagnato = manca & (P_ >= 0.2)
+        fr = np.where(bagnato, S_ / np.maximum(P_, 1e-6), np.nan)
+        neve, pioggia = bagnato & (fr >= 0.7), bagnato & (fr <= 0.3)
+        lim[neve] = np.minimum(lim[neve], zz[neve])
+        lim[pioggia] = np.maximum(lim[pioggia], zz[pioggia])
     p = f.get("precipitation")
     out = {"t": T, "tw": tw, "lim": lim, "prec": np.clip(p.astype(float), 0, None) if p is not None else np.zeros(T.shape)}
     for p in LIVELLI_PROFILO:
@@ -363,8 +389,8 @@ def taratura_omotermia(ter, ore, t0, misto, prec, stazioni, libera, tpi, A, ore_
     K = np.exp(-d2 / RAGGIO_PESI_KM ** 2)
     prior = 2.0                                                     # come 2 ore con 1 °C di effetto previsto e confermato
     m = (K @ sxy[usate] + prior) / (K @ sxx[usate] + prior)
-    m = np.clip(m, 0.0, 2.0).reshape(misto.shape[1:])
-    info["moltiplicatore"] = float(np.clip(sxy[usate].sum() / sxx[usate].sum(), 0, 2))
+    m = np.clip(m, *OMO_MOLTIPLICATORE).reshape(misto.shape[1:])
+    info["moltiplicatore"] = float(np.clip(sxy[usate].sum() / sxx[usate].sum(), *OMO_MOLTIPLICATORE))
     for h, t in enumerate(ore):
         a = 1.0 if t <= t0 else np.exp(-(t - t0).total_seconds() / 3600 / TAU_PESI)
         base[h] = COEFF_OMOTERMIA * (1 + (m - 1) * a)
@@ -505,6 +531,16 @@ def ora_testo(t):
 
 # ------------------------------------------------------------------ esecuzione
 def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
+    try:
+        _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare)
+    except Exception as err:                         # un modello difettoso non deve fermare tutto
+        print(f"  {m['nome']:13s} scartato per un errore ({type(err).__name__}: {str(err)[:80]})")
+        if m in modelli:
+            modelli.remove(m)
+        per_modello.pop(m["id"], None)
+
+
+def _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     t1 = time.time()
     try:
         mod = D.scarica_dwd(m, ore) if m["fonte"] == "dwd" else D.scarica_om(m, ore)
@@ -544,13 +580,42 @@ def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     extra = ""
     if mod.get("storia"):
         st_ = mod["storia"]
-        extra = (f" (+{st_['passato']} ore passate dalle corse precedenti, verifica su {st_['verifica']} ore a 3 h di anticipo,"
-                 f" {st_['precedenti']} ore future mediate con le 2 corse precedenti)")
+        parti = [f"+{st_['passato']} ore passate dalle corse precedenti", f"verifica su {st_['verifica']} ore a 3 h di anticipo"]
+        if st_.get("precedenti"):
+            parti.append(f"{st_['precedenti']} ore future mediate con le 2 corse precedenti")
+        extra = " (" + ", ".join(parti) + ")"
     print(f"  {m['nome']:13s} corsa {ora_testo(mod['corsa'])}, {len(nativi)} ore{mb}, {time.time() - t1:.0f} s{extra}")
     modelli.append(m)
     if any(k.startswith("pt_") for k in campi):
         campi["hs"] = interp.applica(np.nan_to_num(mod["hsurf"]), ig, wg).reshape(LAT.shape)
     per_modello[m["id"]] = {"mod": mod, "interp": interp, "campi": campi, "nativi": nativi}
+
+
+def _con_tetto(w, ok, tetto):
+    """Pesi normalizzati sui modelli disponibili, nessuno oltre il tetto (quando i modelli sono abbastanza)."""
+    w = np.where(ok, w, 0.0)
+    w = w / np.maximum(w.sum(0, keepdims=True), 1e-12)
+    n = ok.sum(0, keepdims=True)
+    for _ in range(5):
+        w = np.where(ok & (n * tetto >= 1), np.minimum(w, tetto), w)
+        w = w / np.maximum(w.sum(0, keepdims=True), 1e-12)
+    return w
+
+
+def _media_nan(a):
+    """Media sul primo asse ignorando i NaN, senza avvisi dove sono tutti NaN."""
+    ok = np.isfinite(a)
+    n = ok.sum(0)
+    return np.where(n > 0, np.where(ok, a, 0).sum(0) / np.maximum(n, 1), np.nan)
+
+
+def _liscia(a, celle):
+    """Media gaussiana di un campo con buchi (NaN), per non far dipendere i pesi da una sola cella."""
+    from scipy.ndimage import gaussian_filter
+    ok = np.isfinite(a)
+    num = gaussian_filter(np.where(ok, a, 0.0), celle, mode="nearest")
+    den = gaussian_filter(ok.astype(float), celle, mode="nearest")
+    return np.where(den > 0.05, num / np.maximum(den, 1e-9), np.nan)
 
 
 def esegui(cartella=".", apri=True):
@@ -627,56 +692,133 @@ def esegui(cartella=".", apri=True):
         tabella.append({"id": m["id"], "nome": m["nome"], "corsa": ora_testo(pm["mod"]["corsa"]),
                         "bias": None if not np.isfinite(gb) else round(gb, 2),
                         "rmse": None if not np.isfinite(gm) else round(float(np.sqrt(gm)), 2), "confronti": n})
-    # 5. pesi, correzione e miscela
-    print("\n5) Pesi dei modelli e miscela")
+    # 5. limite di base: il RUC corretto con le stazioni; dopo la fine del RUC i modelli che gli erano piu' vicini
+    print("\n5) Limite di base e confronto tra i modelli")
     nore, ny, nx = len(ore), LAT.shape[0], LAT.shape[1]
+    N_ = ny * nx
     ids = [m["id"] for m in modelli]
-    mse_tutti = np.stack([per_modello[k]["mse"] if per_modello[k]["mse"] is not None else np.full(ny * nx, np.nan) for k in ids])
+    nmod = len(ids)
+    mse_tutti = np.stack([per_modello[k]["mse"] if per_modello[k]["mse"] is not None else np.full(N_, np.nan) for k in ids])
     if np.isfinite(mse_tutti).any():
         mse_tutti = np.where(np.isfinite(mse_tutti), mse_tutti, np.nanmax(mse_tutti, axis=0, keepdims=True))
         w_skill = 1.0 / np.maximum(mse_tutti, 0.09)              # pesi inversi all'errore (minimo 0,3 °C)
     else:
-        w_skill = np.ones((len(ids), ny * nx))
+        mse_tutti = np.full((nmod, N_), 1.0)
+        w_skill = np.ones((nmod, N_))
     w_skill /= w_skill.sum(0, keepdims=True)
-    if len(ids) > 2:                                 # moderazione: nessun modello oltre il 50% del peso
-        for _ in range(4):
-            w_skill = np.minimum(w_skill, PESO_MAX)
-            w_skill /= w_skill.sum(0, keepdims=True)
-    bias_tutti = np.stack([np.nan_to_num(per_modello[k]["bias"]) if per_modello[k]["bias"] is not None else np.zeros(ny * nx) for k in ids])
-    lim = np.stack([per_modello[k]["campi"]["lim"] for k in ids])            # [modello, ora, y, x]
-    prec = np.stack([per_modello[k]["campi"]["prec"] for k in ids])
-    misto = np.full((nore, ny, nx), np.nan, np.float32)
-    prec_m = np.full((nore, ny, nx), np.nan, np.float32)
-    spread = np.full((nore, ny, nx), np.nan, np.float32)
-    migliore = np.full((nore, ny, nx), 255, np.uint8)
-    pesi_ora = np.zeros((len(ids), nore, ny, nx), np.float32)
+    w_mix = _con_tetto(w_skill, np.ones_like(w_skill, bool), PESO_MAX) if nmod > 2 else w_skill
+    bias_tutti = np.stack([np.nan_to_num(per_modello[k]["bias"]) if per_modello[k]["bias"] is not None else np.zeros(N_) for k in ids])
+    lim = np.stack([per_modello[k]["campi"]["lim"] for k in ids]).reshape(nmod, nore, N_)
+    prec = np.nan_to_num(np.stack([per_modello[k]["campi"]["prec"] for k in ids]).reshape(nmod, nore, N_))
+    ib = ids.index(MODELLO_BASE) if MODO == "ruc" and MODELLO_BASE in ids else None
+    # limiti corretti con le stazioni (meta' dell'errore a 2 m, al massimo 150 m, si spegne in ~6 ore)
+    Lc = np.full((nmod, nore, N_), np.nan, np.float32)
+    w_ora = np.zeros((nmod, nore, N_), np.float32)          # miscela pesata con le stazioni (riserva e disaccordo)
     for h, t in enumerate(ore):
         tau = max(0.0, (t - t0).total_seconds() / 3600)
         a = np.exp(-tau / TAU_PESI)
-        L = lim[:, h].reshape(len(ids), -1)
-        ok = np.isfinite(L)
-        n_ok = ok.sum(0)
-        w = np.where(ok, a * w_skill + (1 - a) / np.maximum(n_ok, 1), 0)
-        s = w.sum(0)
-        w = np.where(s > 0, w / np.where(s > 0, s, 1), 0)
-        corr = np.clip(-a * bias_tutti / GAMMA_TW, -CORREZIONE_MAX, CORREZIONE_MAX)
-        Lc = np.where(ok, L + corr, 0)
-        mix = np.where(n_ok > 0, (w * Lc).sum(0), np.nan)
-        misto[h] = mix.reshape(ny, nx)
-        Pm = prec[:, h].reshape(len(ids), -1)
-        prec_m[h] = np.where(n_ok > 0, (w * np.nan_to_num(Pm)).sum(0), np.nan).reshape(ny, nx)
-        spread[h] = np.where(n_ok > 1, np.sqrt((w * (Lc - mix) ** 2).sum(0)), np.nan).reshape(ny, nx)
+        corr = np.clip(-FORZA_CORREZIONE * np.exp(-tau / TAU_CORREZIONE) * bias_tutti / GAMMA_TW, -CORREZIONE_MAX, CORREZIONE_MAX)
+        Lc[:, h] = lim[:, h] + corr
+        ok = np.isfinite(lim[:, h])
+        w = np.where(ok, a * w_mix + (1 - a) / np.maximum(ok.sum(0), 1), 0)
+        w_ora[:, h] = w / np.maximum(w.sum(0), 1e-12)
+    misto = np.full((nore, N_), np.nan, np.float32)
+    prec_m = np.full((nore, N_), np.nan, np.float32)
+    pesi_ora = np.zeros((nmod, nore, N_), np.float32)
+    def miscela(h, w):
+        ok = np.isfinite(Lc[:, h])
+        return np.where(ok.any(0), (w * np.nan_to_num(Lc[:, h])).sum(0), np.nan), (w * prec[:, h]).sum(0)
+    # ore con il RUC (in quasi tutta l'area)
+    con_ruc = [h for h in range(nore) if ib is not None and np.isfinite(Lc[ib, h]).mean() > 0.5]
+    fine = max(con_ruc) if con_ruc else None
+    for h in range(nore):
+        m_, p_ = miscela(h, w_ora[:, h])
+        if h in con_ruc:
+            okb = np.isfinite(Lc[ib, h])
+            misto[h] = np.where(okb, Lc[ib, h], m_)
+            prec_m[h] = np.where(okb, prec[ib, h], p_)
+            pesi_ora[:, h] = np.where(okb[None, :], (np.arange(nmod) == ib)[:, None], w_ora[:, h])
+        else:
+            misto[h], prec_m[h], pesi_ora[:, h] = m_, p_, w_ora[:, h]
+    # dopo la fine del RUC: pesi per vicinanza al RUC nelle sue ultime ore, zona per zona, e raccordo senza salti
+    dopo = [h for h in range(nore) if fine is not None and h > fine]
+    info_dopo = None
+    sigma_vic = np.zeros(N_)
+    if dopo:
+        altri = np.array([i != ib for i in range(nmod)])
+        ultime = [h for h in con_ruc if ore[h] > t0][-VICINANZA_ORE:] or con_ruc[-VICINANZA_ORE:]
+        d2 = np.stack([(Lc[:, h] - Lc[ib, h][None, :]) ** 2 for h in ultime])            # [ora, modello, cella]
+        msd = _media_nan(d2)                                                              # [modello, cella]
+        msd = np.stack([_liscia(x.reshape(ny, nx), LISCIA_CELLE).ravel() for x in msd])
+        # solo i modelli che arrivano oltre la fine del RUC contano
+        oltre = np.array([np.isfinite(Lc[i, dopo]).mean() > 0.05 for i in range(nmod)])
+        w_vic = np.where((altri & oltre)[:, None] & np.isfinite(msd), 1.0 / np.maximum(msd, VICINANZA_MIN ** 2), 0.0)
+        if w_vic.sum() > 0:
+            # differenza tra RUC e miscela "vicina" nelle ultime ore del RUC: si raccorda e poi si spegne
+            def vicina(h):
+                ok = np.isfinite(Lc[:, h]) & (w_vic > 0)
+                w = _con_tetto(np.where(ok, w_vic, 0), ok, PESO_MAX_DOPO)
+                return w, np.where(ok.any(0), (w * np.nan_to_num(Lc[:, h])).sum(0), np.nan)
+            scarti = []
+            for h in ultime[-3:]:
+                _, v = vicina(h)
+                scarti.append(Lc[ib, h] - v)
+            delta = np.nan_to_num(_media_nan(np.stack(scarti)))
+            w_fine, v_fine = vicina(fine)
+            sigma_vic = np.sqrt(np.nan_to_num(np.nansum(w_fine * msd, axis=0)))          # quanto i modelli scelti si scostavano dal RUC
+            for h in dopo:
+                w, v = vicina(h)
+                ok = np.isfinite(v)
+                dt = (ore[h] - ore[fine]).total_seconds() / 3600
+                misto[h] = np.where(ok, v + delta * np.exp(-dt / TAU_RACCORDO), misto[h])
+                prec_m[h] = np.where(ok, (w * prec[:, h]).sum(0), prec_m[h])
+                pesi_ora[:, h] = np.where(ok[None, :], w, pesi_ora[:, h])
+            medi_fine = vicina(dopo[0])[0].mean(1)
+            info_dopo = {"dalle": ora_testo(ore[dopo[0]]), "ore": len(dopo),
+                         "pesi": {modelli[i]["nome"]: round(100 * float(medi_fine[i])) for i in np.argsort(-medi_fine) if medi_fine[i] >= 0.005},
+                         "scarto": round(float(np.nanmedian(sigma_vic)))}
+    # disaccordo e affidabilita': quanto e' incerto il limite in ogni punto (± metri)
+    if ib is not None:
+        sigma_staz = FORZA_CORREZIONE * np.sqrt(mse_tutti[ib]) / GAMMA_TW                  # errore recente del RUC sulle stazioni
+    else:
+        sigma_staz = FORZA_CORREZIONE * np.sqrt((w_mix * mse_tutti).sum(0)) / GAMMA_TW
+    spread = np.full((nore, N_), np.nan, np.float32)
+    incertezza = np.full((nore, N_), np.nan, np.float32)
+    migliore = np.full((nore, N_), 255, np.uint8)
+    for h in range(nore):
+        w = w_ora[:, h]                                   # tutti i modelli, pesati con le stazioni
+        ok = np.isfinite(Lc[:, h])
+        dev = np.where(ok, Lc[:, h] - np.nan_to_num(misto[h])[None, :], 0)
+        spread[h] = np.where(ok.sum(0) > 1, np.sqrt((w * dev ** 2).sum(0)), np.nan)
+        extra = sigma_vic ** 2 if h in dopo else 0.0
+        incertezza[h] = np.where(np.isfinite(misto[h]), np.sqrt(sigma_staz ** 2 + np.nan_to_num(spread[h]) ** 2 + extra), np.nan)
         ws = np.where(ok, w_skill, -1)
-        migliore[h] = np.where(n_ok > 0, np.argmax(ws, axis=0), 255).reshape(ny, nx)
-        pesi_ora[:, h] = w.reshape(len(ids), ny, nx)
-    medi = {k: float(np.nanmean(w_skill[i])) for i, k in enumerate(ids)}
+        migliore[h] = np.where(ok.any(0), np.argmax(ws, axis=0), 255)
+    misto, prec_m, spread, incertezza = (x.reshape(nore, ny, nx) for x in (misto, prec_m, spread, incertezza))
+    migliore = migliore.reshape(nore, ny, nx)
+    pesi_ora = pesi_ora.reshape(nmod, nore, ny, nx)
+    futuro = [h for h, t in enumerate(ore) if t >= t0]
     for r in tabella:
-        r["peso"] = round(100 * medi[r["id"]])
+        r["peso"] = round(100 * float(pesi_ora[ids.index(r["id"])][futuro].mean()))
+    if ib is not None and con_ruc:
+        base = {"modo": "ruc", "id": MODELLO_BASE, "nome": modelli[ib]["nome"], "fine": ora_testo(ore[fine]), "dopo": info_dopo}
+        print(f"  base: {modelli[ib]['nome']} fino alle {ora_testo(ore[fine])} ({len(con_ruc)} ore); correzione con le stazioni al massimo ±{CORREZIONE_MAX:.0f} m")
+        if info_dopo:
+            print(f"  dopo, dalle {info_dopo['dalle']}: i modelli piu' vicini al RUC nelle sue ultime {len(ultime)} ore: "
+                  + ", ".join(f"{k} {v}%" for k, v in info_dopo["pesi"].items()) + f" (scarto tipico dal RUC {info_dopo['scarto']} m)")
+    else:
+        base = {"modo": "miscela", "id": None, "nome": None, "fine": None, "dopo": None}
+        print("  base: miscela pesata dei modelli" + (" (ICON-D2-RUC non disponibile)" if MODO == "ruc" else ""))
     print(f"  {'modello':13s} {'corsa':16s} {'errore medio':>13s} {'errore tipico':>14s} {'peso':>5s}")
     for r in tabella:
         b = "-" if r["bias"] is None else f"{r['bias']:+.1f} °C"
         e = "-" if r["rmse"] is None else f"{r['rmse']:.1f} °C"
         print(f"  {r['nome']:13s} {r['corsa']:16s} {b:>13s} {e:>14s} {r['peso']:>4d}%")
+    k0 = ore.index(t0)
+    cl = lambda x: "alta" if x <= AFFIDABILITA[0] else ("media" if x <= AFFIDABILITA[1] else "bassa")
+    for etich, hh in (("adesso", k0), ("+12 h", min(k0 + 12, nore - 1)), (f"+{nore - 1 - k0} h", nore - 1)):
+        v = float(np.nanmedian(incertezza[hh]))
+        print(f"  affidabilità {etich:7s}: ± {v:.0f} m in media ({cl(v)})")
 
     # 6. omotermia, tarata con le stazioni di fondovalle, e limite finale
     print("\n6) Omotermia nelle valli")
@@ -727,12 +869,12 @@ def esegui(cartella=".", apri=True):
             print("  nessun segnale nelle prossime ore")
 
     # 9. tabella delle localita'
-    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento, fen)
+    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento, fen, incertezza)
 
     # 10. esportazione
     print("\n9) Mappa")
     dati = esporta(ore, t0, modelli, per_modello, misto, omo, prec_m, spread, migliore, pesi_ora, stazioni, libera,
-                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen)
+                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen, base, incertezza)
     html = scrivi_html(dati)
     print(f"  {html}  ({os.path.getsize(html) / 1e6:.1f} MB)   tempo totale {time.time() - t_inizio:.0f} s")
     D.pulisci_cache()
@@ -742,7 +884,7 @@ def esegui(cartella=".", apri=True):
             webbrowser.open("file://" + os.path.abspath(html))
         except Exception:
             pass
-    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "tabella": tabella,
+    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "incertezza": incertezza, "base": base, "tabella": tabella,
             "stazioni": stazioni, "libera": libera, "localita": righe, "html": html}
 
 
@@ -918,7 +1060,7 @@ def salva_verifica_pluviometri(ver, t0):
                     f"{ver['mae_base']:.1f}", f"{ver['mae_corr']:.1f}", f"{ver['sxy']:.2f}", f"{ver['sxx']:.2f}"])
 
 
-def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None):
+def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None, incertezza=None):
     g = D.GRIGLIA
     righe = []
     for nome, la, lo, q in LOCALITA:
@@ -938,11 +1080,12 @@ def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None):
                       "cm_ora": neve_per_ora(Lq, Pq, q, fattore_vento_punto(vento, la, lo, len(ore)))})
         righe[-1]["cm"] = cm_cumulati(righe[-1]["cm_ora"], ore.index(t0))
         righe[-1]["fen"] = fen["cat"][:, int(round(y)), int(round(x))].astype(int) if fen is not None else np.zeros(len(ore), int)
+        righe[-1]["incertezza"] = val(incertezza) if incertezza is not None else np.full(len(ore), np.nan)
     return righe
 
 
 def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, pesi_ora, stazioni, libera, residuo, A,
-            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None):
+            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None, base=None, incertezza=None):
     g = D.GRIGLIA
     campi_lim = {"misto": b64(codifica(misto, 20))}
     for m in modelli:
@@ -975,9 +1118,13 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                 for t in ore],
         "indice_adesso": ore.index(t0),
         "modelli": [{"id": m["id"], "nome": m["nome"], "colore": m["colore"], "risoluzione": m["risoluzione"],
-                     "corsa_testo": ora_testo(per_modello[m["id"]]["mod"]["corsa"])} for m in modelli],
+                     "corsa_testo": ora_testo(per_modello[m["id"]]["mod"]["corsa"]), "sfidante": bool(m.get("sfidante"))}
+                    for m in modelli],
+        "base": base or {"modo": "miscela", "id": None, "nome": None},
         "campi": {"lim": campi_lim, "omo": b64(codifica(omo, 10)), "prec": b64(codifica(prec, 0.1)),
-                  "spread": b64(codifica(spread, 20)), "migliore": b64(migliore), "pesi": pesi},
+                  "spread": b64(codifica(spread, 20)), "migliore": b64(migliore), "pesi": pesi,
+                  "incertezza": b64(codifica(incertezza, 10)) if incertezza is not None else None},
+        "affidabilita": {"alta": AFFIDABILITA[0], "media": AFFIDABILITA[1]},
         "griglia_pesi": gp,
         "dem": dem_per_mappa(ter),
         "stazioni": [{"rete": s_["rete"], "codice": s_["codice"], "nome": s_["nome"], "lat": round(s_["lat"], 5),
@@ -987,9 +1134,14 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                      for j, s_ in enumerate(stazioni)],
         "oss": oss,
         "verifica": {"modelli": {r["id"]: r for r in tabella}, "ore": len(ore_ver),
-                     "nota": f"Temperatura dei modelli contro {int(libera.sum())} stazioni di libera atmosfera nelle ultime "
-                             f"{len(ore_ver)} ore. Peso = media sull'area adesso; nelle ore successive i pesi tornano "
-                             f"gradualmente uguali."},
+                     "nota": (f"Temperatura a 2 m dei modelli contro {int(libera.sum())} stazioni di libera atmosfera nelle ultime "
+                              f"{len(ore_ver)} ore (il RUC con previsioni fatte 3 ore prima). "
+                              + (f"Peso = quanto conta nella mappa nelle prossime ore: il limite è quello di {base['nome']} "
+                                 f"fino alle {base['fine']}, corretto con le stazioni (al massimo ±{CORREZIONE_MAX:.0f} m) e con "
+                                 f"l'omotermia"
+                                 + ("; dopo, i modelli che nelle sue ultime ore gli erano più vicini." if base.get("dopo") else ".")
+                                 if base and base.get("modo") == "ruc" else
+                                 "Peso = quanto conta nella miscela, in media sull'area nelle prossime ore."))},
         "sottotitolo": f"Veneto e Trentino-Alto Adige · elaborato {ora_testo(datetime.now(timezone.utc))}",
         "crediti": "Modelli: DWD (ICON-D2, ICON-D2-RUC), MeteoSvizzera (ICON-CH1), ItaliaMeteo-ARPAE (ICON-2I), "
                    "Météo-France (AROME), GeoSphere Austria (C-LAEF), via Open-Meteo dove indicato. Stazioni: Meteotrentino, "
@@ -997,11 +1149,13 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                    "Elaborazione sperimentale, non un servizio ufficiale.",
         "localita": [{"nome": r["nome"], "lat": r["lat"], "lon": r["lon"], "quota": r["quota"],
                       "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"]),
-                      "cm_ora": [round(float(v), 2) for v in r["cm_ora"]], "fen": [int(v) for v in r["fen"]]} for r in righe],
+                      "cm_ora": [round(float(v), 2) for v in r["cm_ora"]], "fen": [int(v) for v in r["fen"]],
+                      "incertezza": lista(r["incertezza"])} for r in righe],
         "fen": esporta_fenomeni(fen),
         "oro": esporta_oro(vento),
         "vento": esporta_venti(vento, len(ore)),
-        "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM},
+        "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM,
+                      "modo": MODO, "forza_correzione": FORZA_CORREZIONE, "correzione_max": CORREZIONE_MAX, "tau_correzione": TAU_CORREZIONE},
     }
     os.makedirs(CARTELLA_USCITE, exist_ok=True)
     with open(os.path.join(CARTELLA_USCITE, "neve_dati.json"), "w", encoding="utf-8") as f:
