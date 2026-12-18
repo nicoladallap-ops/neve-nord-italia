@@ -1,0 +1,7 @@
+numpy
+requests
+scipy
+pyproj
+omfiles
+eccodes
+rasterio

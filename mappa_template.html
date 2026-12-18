@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Limite neve – Veneto e Trentino-Alto Adige</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root { --ink:#1d1c1a; --ink2:#52514e; --muto:#7d7c77; --bordo:#e1e0d9; --sfondo:#fcfcfb; --pannello:#ffffff; }
+  html, body { margin:0; height:100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color:var(--ink); }
+  #app { display:flex; height:100%; }
+  #mappa { flex:1; height:100%; background:#eef0ea; }
+  #pannello { width:340px; max-width:85vw; height:100%; overflow:auto; background:var(--pannello); border-left:1px solid var(--bordo);
+              padding:14px 16px 20px; box-sizing:border-box; font-size:13px; line-height:1.4; }
+  h1 { font-size:16px; margin:0 0 2px; font-weight:650; }
+  .sotto { color:var(--muto); font-size:12px; margin-bottom:10px; }
+  .blocco { border-top:1px solid var(--bordo); padding-top:10px; margin-top:10px; }
+  .blocco h2 { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--ink2); margin:0 0 6px; font-weight:600; }
+  label { display:flex; align-items:center; gap:6px; margin:3px 0; cursor:pointer; }
+  select, input[type=range] { width:100%; }
+  select { padding:4px; font-size:13px; }
+  #ora { font-weight:600; font-size:14px; }
+  #ora-nota { color:var(--muto); font-size:12px; }
+  .riga-ora { display:flex; gap:8px; align-items:center; }
+  button { font-size:13px; padding:3px 9px; border:1px solid var(--bordo); background:#f6f6f3; border-radius:5px; cursor:pointer; }
+  .legenda { display:flex; height:12px; border-radius:2px; overflow:hidden; margin:4px 0 2px; }
+  .legenda span { flex:1; }
+  .scala { display:flex; justify-content:space-between; color:var(--muto); font-size:11px; }
+  .modelli-col { display:grid; grid-template-columns:14px 1fr; gap:3px 6px; align-items:center; font-size:12px; }
+  .q { width:12px; height:12px; border-radius:2px; display:inline-block; }
+  table.ver { width:100%; border-collapse:collapse; font-size:12px; margin-top:4px; }
+  table.ver th { text-align:right; color:var(--muto); font-weight:500; padding:2px 3px; }
+  table.ver th:first-child, table.ver td:first-child { text-align:left; }
+  table.ver td { text-align:right; padding:2px 3px; border-top:1px solid var(--bordo); font-variant-numeric:tabular-nums; }
+  #info { font-size:12px; }
+  #info table { width:100%; border-collapse:collapse; }
+  #info td { padding:1px 3px; font-variant-numeric:tabular-nums; }
+  #info td:last-child { text-align:right; }
+  .nota { color:var(--muto); font-size:11.5px; }
+  .neve-tt { font-size:12px; }
+  .neve-tt .neve-nota { color:#7d7c77; }
+  .neve-tab td { padding:0 4px; font-size:12px; }
+  .neve-celle { image-rendering: pixelated; }
+  #apri { display:none; }
+  @media (max-width: 700px) {
+    #pannello { position:absolute; right:0; top:0; z-index:1000; transform:translateX(100%); transition:transform .2s; box-shadow:-2px 0 8px rgba(0,0,0,.15); }
+    #pannello.aperto { transform:none; }
+    #apri { display:block; position:absolute; right:10px; top:10px; z-index:1001; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="mappa"></div>
+  <button id="apri">☰ Limite neve</button>
+  <div id="pannello">
+    <h1>Limite neve</h1>
+    <div class="sotto" id="sottotitolo"></div>
+
+    <div class="riga-ora"><button id="play">▶</button><div><div id="ora"></div><div id="ora-nota"></div></div></div>
+    <input type="range" id="slider" min="0" max="0" step="1" value="0">
+
+    <div class="blocco">
+      <h2>Limite neve da</h2>
+      <select id="fonte"></select>
+      <label><input type="checkbox" id="chk-omo"> con l'omotermia (raffreddamento da fusione nelle valli)</label>
+      <label><input type="checkbox" id="chk-linea" checked> linea della neve</label>
+      <label>opacità <input type="range" id="opacita" min="0.2" max="1" step="0.05" value="0.72"></label>
+      <div class="legenda" id="leg-dist"></div>
+      <div class="scala"><span>pioggia: limite molto sopra</span><span>neve: terreno molto sopra</span></div>
+      <div class="nota" id="nota-quote"></div>
+    </div>
+
+    <div class="blocco">
+      <h2>Altri livelli</h2>
+      <label><input type="checkbox" id="chk-staz" checked> stazioni (contorno nero = libera atmosfera)</label>
+      <label><input type="checkbox" id="chk-migliore"> modello migliore per zona</label>
+      <label><input type="checkbox" id="chk-spread"> disaccordo tra i modelli</label>
+      <label><input type="checkbox" id="chk-prec"> precipitazione oraria (miscela)</label>
+      <div class="modelli-col" id="leg-modelli"></div>
+    </div>
+
+    <div class="blocco">
+      <h2>Verifica sulle stazioni di libera atmosfera</h2>
+      <div class="nota" id="ver-nota"></div>
+      <table class="ver" id="ver"></table>
+    </div>
+
+    <div class="blocco">
+      <h2>Località</h2>
+      <table class="ver" id="localita"></table>
+      <div class="nota">Limite (miscela) e cosa cade alla quota del paese, se precipita.</div>
+    </div>
+
+    <div class="blocco">
+      <h2>Nel punto</h2>
+      <div id="info" class="nota">Fai clic sulla mappa.</div>
+    </div>
+
+    <div class="blocco nota" id="crediti"></div>
+  </div>
+</div>
+<script>
+/*__LIBRERIA__*/
+</script>
+<script>
+(function () {
+  "use strict";
+  var D = /*__DATI__*/null;
+  var $ = function (id) { return document.getElementById(id); };
+  var map = L.map("mappa", {zoomControl: true, preferCanvas: true});
+  var basi = {
+    "Topografica (OpenTopoMap)": L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {maxZoom: 17, attribution: "© OpenStreetMap, SRTM · stile OpenTopoMap (CC-BY-SA)"}),
+    "Stradale (OpenStreetMap)": L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: "© OpenStreetMap"}),
+    "Chiara (CARTO)": L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {maxZoom: 19, attribution: "© OpenStreetMap © CARTO"}),
+    "Satellite (Esri)": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {maxZoom: 18, attribution: "© Esri, Maxar, Earthstar Geographics"})
+  };
+  basi["Topografica (OpenTopoMap)"].addTo(map);
+  L.control.layers(basi, null, {position: "topleft"}).addTo(map);
+  L.control.scale({imperial: false}).addTo(map);
+  var G = D.griglia;
+  map.fitBounds([[G.lat_n - (G.ny - 1) * G.dlat, G.lon0], [G.lat_n, G.lon0 + (G.nx - 1) * G.dlon]]);
+
+  var neve = NeveNordItalia.crea(map, D, {});
+  neve.livello.addTo(map);
+  neve.stazioni.addTo(map);
+  window.mappaNeve = {map: map, neve: neve};      // accesso dalla console del browser
+
+  // testi
+  $("sottotitolo").textContent = D.sottotitolo || "";
+  $("crediti").innerHTML = D.crediti || "";
+  var sel = $("fonte");
+  [["misto", "Miscela pesata dei modelli (consigliata)"], ["migliore", "Modello migliore in ogni zona"]].concat(
+    D.modelli.map(function (m) { return [m.id, m.nome + " (corsa " + m.corsa_testo + ")"]; })).forEach(function (o) {
+    var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
+  });
+  // legenda della distanza dal limite
+  var leg = $("leg-dist");
+  ["#04440f", "#137122", "#259033", "#5aab5e", "#8bc38c", "#badbba", "#b7d3f6", "#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#0d366b"].forEach(function (c) {
+    var s = document.createElement("span"); s.style.background = c; leg.appendChild(s);
+  });
+  $("leg-modelli").innerHTML = D.modelli.map(function (m) { return "<span class='q' style='background:" + m.colore + "'></span><span>" + m.nome + "</span>"; }).join("");
+  // verifica
+  var V = D.verifica || {};
+  $("ver-nota").textContent = V.nota || "";
+  $("ver").innerHTML = "<tr><th>modello</th><th>errore medio</th><th>errore tipico</th><th>peso</th></tr>" +
+    D.modelli.map(function (m) {
+      var v = (V.modelli || {})[m.id] || {};
+      function g(x) { return x === undefined || x === null ? "–" : (x > 0 ? "+" : "") + x.toFixed(1).replace(".", ",") + " °C"; }
+      return "<tr><td><span class='q' style='background:" + m.colore + "'></span> " + m.nome + "</td><td>" + g(v.bias) + "</td><td>" +
+        (v.rmse === undefined || v.rmse === null ? "–" : v.rmse.toFixed(1).replace(".", ",") + " °C") + "</td><td>" + (v.peso === undefined ? "–" : v.peso + "%") + "</td></tr>";
+    }).join("");
+
+  // ora
+  var slider = $("slider");
+  slider.max = D.ore.length - 1;
+  slider.value = D.indice_adesso || 0;
+  function etichette() {
+    var o = D.ore[+slider.value];
+    $("ora").textContent = o.testo;
+    $("ora-nota").textContent = o.nota || "";
+  }
+  function aggiornaLocalita() {
+    var h = +slider.value, omo = $("chk-omo").checked;
+    $("localita").innerHTML = "<tr><th>località</th><th>quota</th><th>limite</th><th></th></tr>" + (D.localita || []).map(function (l) {
+      var L = l.limite[h], o = l.omo[h], p = l.prec[h];
+      if (L === null || L === undefined) return "";
+      if (omo && o) L -= o;
+      var cosa = p === null || p < 0.2 ? "–" : (L <= l.quota ? "neve" : (L - l.quota < 150 ? "mista" : "pioggia"));
+      return "<tr><td>" + l.nome + "</td><td>" + l.quota + "</td><td>" + Math.round(L / 10) * 10 + " m</td><td>" + cosa + "</td></tr>";
+    }).join("");
+  }
+  slider.addEventListener("input", function () { neve.ora(+slider.value); etichette(); aggiornaInfo(); aggiornaLocalita(); });
+  var timer = null;
+  $("play").addEventListener("click", function () {
+    if (timer) { clearInterval(timer); timer = null; $("play").textContent = "▶"; return; }
+    $("play").textContent = "❚❚";
+    timer = setInterval(function () { slider.value = (+slider.value + 1) % D.ore.length; slider.dispatchEvent(new Event("input")); }, 900);
+  });
+  neve.ora(+slider.value); etichette(); aggiornaLocalita();
+
+  sel.addEventListener("change", function () { neve.fonte(sel.value); aggiornaInfo(); });
+  $("chk-omo").addEventListener("change", function () { neve.omotermia($("chk-omo").checked); aggiornaInfo(); aggiornaLocalita(); });
+  $("chk-linea").addEventListener("change", function () { neve.linea($("chk-linea").checked); });
+  $("opacita").addEventListener("input", function () { neve.opacita(+$("opacita").value); });
+  function interruttore(id, lv) {
+    $(id).addEventListener("change", function () {
+      if ($(id).checked) { lv.addTo(map); if (lv._aggiorna) lv._aggiorna(); } else map.removeLayer(lv);
+    });
+  }
+  interruttore("chk-staz", neve.stazioni);
+  interruttore("chk-migliore", neve.migliore);
+  interruttore("chk-spread", neve.disaccordo);
+  interruttore("chk-prec", neve.precipitazione);
+  $("apri").addEventListener("click", function () { $("pannello").classList.toggle("aperto"); });
+
+  // riquadro informativo nel punto cliccato
+  var punto = null, segno = null;
+  function m(x) { return x === x && x !== null && x !== undefined ? Math.round(x / 10) * 10 + " m" : "–"; }
+  function aggiornaInfo() {
+    if (!punto) return;
+    var v = neve.valori(punto.lat, punto.lng), zt = neve.quotaTerreno(punto.lat, punto.lng), fonte = neve.fonte();
+    var L0 = fonte === "misto" ? v.misto : fonte === "migliore" ? (v.migliore ? v.limiti[v.migliore.id] : NaN) : v.limiti[fonte];
+    var Lf = $("chk-omo").checked && v.omo === v.omo ? L0 - v.omo : L0;
+    var h = "<table>";
+    h += "<tr><td>Quota del terreno</td><td>" + m(zt) + "</td></tr>";
+    h += "<tr><td><b>Limite neve</b> (" + (sel.options[sel.selectedIndex].text.split(" (")[0]) + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
+    if (zt === zt && Lf === Lf) h += "<tr><td colspan=2>" + (zt >= Lf ? "neve al suolo: terreno " + m(zt - Lf) + " sopra il limite" : "pioggia al suolo: limite " + m(Lf - zt) + " sopra il terreno") + "</td></tr>";
+    if (v.omo === v.omo && v.omo > 5) h += "<tr><td>Abbassamento da omotermia</td><td>" + m(v.omo) + "</td></tr>";
+    if (v.prec === v.prec) h += "<tr><td>Precipitazione nell'ora</td><td>" + v.prec.toFixed(1).replace(".", ",") + " mm</td></tr>";
+    if (v.spread === v.spread) h += "<tr><td>Disaccordo tra i modelli</td><td>± " + m(v.spread) + "</td></tr>";
+    if (v.migliore) h += "<tr><td>Modello migliore qui</td><td>" + v.migliore.nome + "</td></tr>";
+    h += "</table><table style='margin-top:6px'>";
+    D.modelli.forEach(function (mm) {
+      var p = v.pesi[mm.id];
+      h += "<tr><td><span class='q' style='background:" + mm.colore + "'></span> " + mm.nome + "</td><td>" + m(v.limiti[mm.id]) +
+           (p !== undefined && p !== 255 ? " · peso " + p + "%" : "") + "</td></tr>";
+    });
+    h += "</table>";
+    $("info").innerHTML = h;
+    $("nota-quote").textContent = "Quote del terreno: " + neve.fonteQuote();
+  }
+  map.on("click", function (e) {
+    punto = e.latlng;
+    if (segno) segno.setLatLng(punto); else segno = L.circleMarker(punto, {radius: 5, color: "#1d1c1a", weight: 2, fill: false}).addTo(map);
+    aggiornaInfo();
+  });
+  setTimeout(function () { $("nota-quote").textContent = "Quote del terreno: " + neve.fonteQuote(); }, 3000);
+})();
+</script>
+</body>
+</html>
