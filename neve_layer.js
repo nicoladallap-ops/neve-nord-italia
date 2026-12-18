@@ -126,7 +126,13 @@
     return w > 0.3 ? s / w * passo : NaN;
   };
   // ore sommate per la neve fresca: tra adesso e l'ora scelta (avanti o indietro)
-  Dati.prototype.intervallo = function (ora) { return [Math.min(this.adesso, ora), Math.max(this.adesso, ora)]; };
+  // ore sommate per la neve fresca, sempre in avanti: da adesso (o dall'inizio della mappa) fino
+  // all'ora scelta; la precipitazione dell'ora h e' quella caduta nell'ora che finisce a h
+  Dati.prototype.modoCm = "adesso";
+  Dati.prototype.intervallo = function (ora) {
+    var a = this.modoCm === "inizio" ? 0 : this.adesso;
+    return [a, Math.max(a, ora)];
+  };
   // indice nella griglia del vento (~650 m) del punto con coordinate di griglia comune gx, gy (-1 fuori)
   Dati.prototype.idxOro = function (gx, gy) {
     if (!this.oro) return -1;
@@ -503,6 +509,7 @@
       ventoPunto: function (lat, lon) { return stato.livelloVento ? dati.vento(stato.livelloVento, stato.ora, lat, lon) : null; },
       vista: function (v) { if (v === undefined) return stato.vista; stato.vista = v; ridipingi(); },
       cm: function (lat, lon) { var gg = dati.gxy(lat, lon); return dati.cm(gg[0], gg[1], quotaTerreno(lat, lon), stato.ora); },
+      modoCm: function (m) { if (m === undefined) return dati.modoCm; dati.modoCm = m; ridipingi(); },
       intervalloCm: function () { var iv = dati.intervallo(stato.ora); return [D.ore[iv[0]], D.ore[iv[1]]]; },
       legendaCm: {soglie: SOGLIE_CM, nomi: NOMI_CM, colori: ["#efe9f6", "#dcd0ec", "#c6b3e0", "#ae94d2", "#9575c2", "#7c58b0", "#643f9b", "#4d2b82", "#361a63"]},
       cursore: function (b) { stato.cursore = !!b; if (!b) cur.style.display = "none"; },
@@ -598,5 +605,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.3"};
+  global.NeveNordItalia = {crea: crea, versione: "1.4"};
 })(window);

@@ -71,6 +71,10 @@
         <label><input type="radio" name="vista" value="cm"> neve fresca (cm)</label>
       </div>
       <div id="blocco-cm" style="display:none">
+        <label>somma da <select id="modo-cm" style="width:auto">
+          <option value="adesso">adesso</option>
+          <option value="inizio">inizio della mappa (6 ore fa)</option>
+        </select></label>
         <div class="legenda-cm" id="leg-cm"></div>
         <div class="nota" id="nota-cm"></div>
       </div>
@@ -188,7 +192,9 @@
   function aggiornaLocalita() {
     var h = +slider.value;
     $("localita").innerHTML = "<tr><th>località</th><th>quota</th><th>limite</th><th></th><th>neve fresca</th></tr>" + (D.localita || []).map(function (l) {
-      var L = l.limite[h], p = l.prec[h], c = l.cm ? l.cm[h] : null;
+      var L = l.limite[h], p = l.prec[h], c = null;
+      if (l.cm_ora) { var iv = neve.intervalloCm(), i0 = D.ore.indexOf(iv[0]), i1 = D.ore.indexOf(iv[1]); c = 0;
+        for (var k = i0 + 1; k <= i1; k++) c += l.cm_ora[k] || 0; }
       if (L === null || L === undefined) return "";
       var cosa = p === null || p < 0.2 ? "–" : (L <= l.quota ? "neve" : (L - l.quota < 150 ? "mista" : "pioggia"));
       var tc = c === null || c === undefined || c < 0.2 ? "–" : c < 1 ? "tracce" : Math.round(c) + " cm";
@@ -211,14 +217,17 @@
     LC.nomi.map(function (n) { return "<span>" + n + "</span>"; }).join("");
   function notaCm() {
     var iv = neve.intervalloCm();
-    $("nota-cm").textContent = iv[0] === iv[1] ? "Sposta il cursore delle ore: la neve fresca si somma tra adesso e l'ora scelta." :
+    $("nota-cm").textContent = iv[0] === iv[1] ? (neve.modoCm() === "adesso" && +slider.value < (D.indice_adesso || 0) ?
+      "Ora passata: per vedere la neve delle ultime ore scegli 'somma da inizio della mappa'." :
+      "Sposta in avanti il cursore delle ore: la neve fresca si somma fino all'ora scelta.") :
       "Neve fresca caduta da " + iv[0].testo + " a " + iv[1].testo + " (stima: rapporto neve/acqua e fusione al suolo vicino al limite).";
   }
+  $("modo-cm").addEventListener("change", function () { neve.modoCm($("modo-cm").value); notaCm(); aggiornaInfo(); aggiornaLocalita(); });
   Array.prototype.forEach.call(document.querySelectorAll("input[name=vista]"), function (r) {
     r.addEventListener("change", function () {
       var cm = r.value === "cm" && r.checked;
       if (!r.checked) return;
-      if (cm && +slider.value === (D.indice_adesso || 0)) { slider.value = D.ore.length - 1; neve.ora(+slider.value); etichette(); aggiornaLocalita(); }
+      if (cm && +slider.value <= (D.indice_adesso || 0)) { slider.value = D.ore.length - 1; neve.ora(+slider.value); etichette(); aggiornaLocalita(); }
       $("blocco-cm").style.display = cm ? "" : "none";
       $("blocco-limite").style.opacity = cm ? 0.45 : 1;
       neve.vista(r.value); notaCm(); aggiornaInfo();

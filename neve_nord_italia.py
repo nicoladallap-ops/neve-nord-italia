@@ -165,15 +165,14 @@ def neve_ora(d, P, N=NEVE):
     return np.where((P >= 0.05) & (d > -N["banda"]) & np.isfinite(d), v, 0.0)
 
 
-def cm_cumulati(limite, prec, quota, adesso, fattore=None):
-    """Per ogni ora s: cm di neve fresca tra adesso e s (come nella mappa). fattore: effetto del
-    vento ora per ora (precipitazione x accumulo), 1 se assente."""
-    per_ora = neve_ora(quota - limite, prec) * (1.0 if fattore is None else np.asarray(fattore))
-    out = np.zeros(len(per_ora))
-    for s_ in range(len(per_ora)):
-        a, b = min(adesso, s_), max(adesso, s_)
-        out[s_] = per_ora[a + 1:b + 1].sum()
-    return out
+def neve_per_ora(limite, prec, quota, fattore=None):
+    """cm di neve fresca caduti in ogni ora. fattore: effetto del vento ora per ora (1 se assente)."""
+    return neve_ora(quota - limite, prec) * (1.0 if fattore is None else np.asarray(fattore))
+
+
+def cm_cumulati(per_ora, adesso):
+    """Neve fresca accumulata da adesso fino a ogni ora (0 per le ore passate), come nella mappa."""
+    return np.array([per_ora[adesso + 1:s_ + 1].sum() if s_ > adesso else 0.0 for s_ in range(len(per_ora))])
 
 
 # ------------------------------------------------------------------ interpolazioni
@@ -777,7 +776,8 @@ def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None):
             return np.where(ok.any(0), (np.nan_to_num(v) * w * ok).sum(0) / np.maximum((w * ok).sum(0), 1e-9), np.nan)
         Lq, Pq = val(misto), val(prec)
         righe.append({"nome": nome, "lat": la, "lon": lo, "quota": q, "limite": Lq, "omo": val(omo), "prec": Pq,
-                      "cm": cm_cumulati(Lq, Pq, q, ore.index(t0), fattore_vento_punto(vento, la, lo, len(ore)))})
+                      "cm_ora": neve_per_ora(Lq, Pq, q, fattore_vento_punto(vento, la, lo, len(ore)))})
+        righe[-1]["cm"] = cm_cumulati(righe[-1]["cm_ora"], ore.index(t0))
     return righe
 
 
@@ -836,7 +836,8 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                    "Provincia di Bolzano (CC0), ARPAV (CC BY 4.0). Terreno: Copernicus DEM, tasselli Terrarium (AWS). "
                    "Elaborazione sperimentale, non un servizio ufficiale.",
         "localita": [{"nome": r["nome"], "lat": r["lat"], "lon": r["lon"], "quota": r["quota"],
-                      "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"])} for r in righe],
+                      "limite": lista(r["limite"]), "omo": lista(r["omo"]), "prec": lista(r["prec"]), "cm": lista(r["cm"]),
+                      "cm_ora": [round(float(v), 2) for v in r["cm_ora"]]} for r in righe],
         "oro": esporta_oro(vento),
         "vento": esporta_venti(vento, len(ore)),
         "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM},
