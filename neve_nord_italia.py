@@ -1423,6 +1423,7 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
         k = ore_oss.index(ore[h])
         oss["t"].append(lista(A["T"][k]))
         oss["tw"].append(lista(A["TW"][k]))
+        oss.setdefault("tw_stimato", []).append([int(b) for b in A.get("TW_stimato", np.zeros_like(A["TW"], bool))[k]])
         for m in modelli:
             serie = mod_in_staz[m["id"]]
             kk = ore_ver.index(ore[h]) if ore[h] in ore_ver else None

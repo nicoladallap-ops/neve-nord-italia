@@ -675,6 +675,27 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
         # restano verso il 95-97%: per avere reti confrontabili l'umidita' si limita al 97%
         td = rugiada(np.where(ok, A["T"], 0.0), np.where(ok, np.minimum(A["UR"], UR_MAX_BULBO), 50.0))
         A["TW"] = np.where(ok, bulbo_umido(np.where(ok, A["T"], 0.0), td, np.broadcast_to(z, A["T"].shape)), np.nan)
+    # stazioni senza igrometro (molte di Meteotrentino misurano solo temperatura e pioggia): lo scarto
+    # temperatura - bulbo umido si prende dalle stazioni vicine (entro ~20 km e 500 m di dislivello) nella
+    # stessa ora; senza vicine resta vuoto
+    A["TW_stimato"] = np.zeros(A["T"].shape, bool)
+    if ok.any() and len(stazioni) > 1:
+        lat = np.array([s["lat"] for s in stazioni]); lon = np.array([s["lon"] for s in stazioni])
+        x = (lon - 11.5) * 111.32 * np.cos(np.radians(46.3)); y = (lat - 46.3) * 110.57
+        d2 = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
+        vicino = (d2 < 20.0 ** 2) & (np.abs(z[:, None] - z[None, :]) < 500)
+        np.fill_diagonal(vicino, False)
+        dep = A["T"] - A["TW"]                                      # [ora, stazione]
+        for h in range(A["T"].shape[0]):
+            manca = np.isfinite(A["T"][h]) & ~np.isfinite(A["TW"][h])
+            if not manca.any():
+                continue
+            dh = dep[h]
+            for j in np.where(manca)[0]:
+                v = dh[vicino[j] & np.isfinite(dh)]
+                if v.size >= 2:
+                    A["TW"][h, j] = A["T"][h, j] - float(np.median(v))
+                    A["TW_stimato"][h, j] = True
     return stazioni, A
 
 

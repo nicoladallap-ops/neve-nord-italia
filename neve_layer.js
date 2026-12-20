@@ -192,11 +192,33 @@
     return (z[o] * (1 - fx) + z[o + 1] * fx) * (1 - fy) + (z[o + g.nx] * (1 - fx) + z[o + g.nx + 1] * fx) * fy;
   };
   // limite neve (m) per la fonte scelta (la miscela contiene gia' l'omotermia)
+  // interpolazione liscia (B-spline cubica su 4x4 celle): niente spigoli tra una cella e l'altra;
+  // dove manca qualche valore si torna alla bilineare
+  function pesiB(t) {
+    var t2 = t * t, t3 = t2 * t;
+    return [(1 - 3 * t + 3 * t2 - t3) / 6, (4 - 6 * t2 + 3 * t3) / 6, (1 + 3 * t + 3 * t2 - 3 * t3) / 6, t3 / 6];
+  }
+  Dati.prototype.campoLiscio = function (arr, ora, gx, gy, passo) {
+    if (!arr) return NaN;
+    var nx = this.nx, ny = this.ny;
+    if (gx < 0 || gy < 0 || gx > nx - 1 || gy > ny - 1) return NaN;
+    var x0 = Math.floor(gx), y0 = Math.floor(gy);
+    if (x0 < 1 || y0 < 1 || x0 > nx - 3 || y0 > ny - 3) return this.campo(arr, ora, gx, gy, passo);
+    var wx = pesiB(gx - x0), wy = pesiB(gy - y0), base = ora * this.N, s = 0;
+    for (var j = 0; j < 4; j++) {
+      var r = base + (y0 - 1 + j) * nx + x0 - 1;
+      for (var i = 0; i < 4; i++) {
+        var v = arr[r + i];
+        if (v === 255) return this.campo(arr, ora, gx, gy, passo);
+        s += wx[i] * wy[j] * v;
+      }
+    }
+    return s * passo;
+  };
   Dati.prototype.fascia = function (h, gx, gy) {
-    // meta' superiore e inferiore della fascia mista (m) nella cella piu' vicina
-    var x = Math.min(this.nx - 1, Math.max(0, Math.round(gx))), y = Math.min(this.ny - 1, Math.max(0, Math.round(gy)));
-    var o = h * this.N + y * this.nx + x, a = this.fasciaSu[o], b = this.fasciaGiu[o];
-    return [a === 255 ? 145 : a * 10, b === 255 ? 127 : b * 10];
+    // meta' superiore e inferiore della fascia mista (m), interpolate
+    var a = this.campoLiscio(this.fasciaSu, h, gx, gy, 10), b = this.campoLiscio(this.fasciaGiu, h, gx, gy, 10);
+    return [a === a ? a : 145, b === b ? b : 127];
   };
   Dati.prototype.limite = function (fonte, ora, gx, gy) {
     var L;
@@ -205,9 +227,9 @@
       if (x < 0 || y < 0 || x >= nx || y >= this.ny) return NaN;
       var b = this.migliore ? this.migliore[ora * this.N + y * nx + x] : 255;
       if (b === 255) return NaN;
-      L = this.campo(this.lim[this.modelli[b].id], ora, gx, gy, 20);
+      L = this.campoLiscio(this.lim[this.modelli[b].id], ora, gx, gy, 20);
     } else {
-      L = this.campo(this.lim[fonte], ora, gx, gy, 20);
+      L = this.campoLiscio(this.lim[fonte], ora, gx, gy, 20);
     }
     return L;
   };
@@ -367,22 +389,53 @@
     }
 
     // ------------------------------------------------ livelli "a celle" (modello migliore, disaccordo, precipitazione)
-    function immagineCelle(colore) {
-      // un'immagine con le righe in spaziatura Mercatore, per sovrapporla senza distorsioni
-      var nx = dati.nx, ny = dati.ny, H = ny * 3, cv = document.createElement("canvas");
-      cv.width = nx; cv.height = H;
-      var ctx = cv.getContext("2d"), img = ctx.createImageData(nx, H), px = img.data;
+    function immagineCelle(colore, categorico) {
+      // immagine 6 volte piu' fine della griglia, con le righe in spaziatura Mercatore, interpolata tra le
+      // celle con una B-spline cubica (4x4 celle): i livelli continui si sfumano, quelli a categorie
+      // prendono in ogni punto la categoria che pesa di piu' (bordi morbidi, senza colori intermedi)
+      var nx = dati.nx, ny = dati.ny, F = 6, W = nx * F, H = ny * F, cv = document.createElement("canvas");
+      cv.width = W; cv.height = H;
+      var ctx = cv.getContext("2d"), img = ctx.createImageData(W, H), px = img.data;
+      var N = nx * ny, cr = new Uint8ClampedArray(N), cg = new Uint8ClampedArray(N), cb = new Uint8ClampedArray(N),
+          ca = new Uint8ClampedArray(N), cat = new Int16Array(N), codici = {}, ncat = 0, out = [0, 0, 0, 0];
+      for (var i = 0; i < N; i++) {
+        out[3] = 255;
+        if (colore(i, out)) {
+          cr[i] = out[0]; cg[i] = out[1]; cb[i] = out[2]; ca[i] = out[3];
+          var cod = out[0] * 65536 + out[1] * 256 + out[2];
+          if (!(cod in codici)) codici[cod] = ++ncat;
+          cat[i] = codici[cod];
+        }
+      }
       var latS = dati.lat_n - (ny - 1) * dati.dlat, latN = dati.lat_n;
       function merc(l) { return Math.log(Math.tan(Math.PI / 4 + l * Math.PI / 360)); }
-      var yN = merc(latN + dati.dlat / 2), yS = merc(latS - dati.dlat / 2), out = [0, 0, 0, 0];
+      var yN = merc(latN + dati.dlat / 2), yS = merc(latS - dati.dlat / 2);
+      var punt = new Float32Array(ncat + 1), rapp = new Int32Array(ncat + 1);
       for (var r = 0; r < H; r++) {
         var ym = yN - (r + 0.5) / H * (yN - yS), lat = (2 * Math.atan(Math.exp(ym)) - Math.PI / 2) * 180 / Math.PI;
-        var gy = Math.round((dati.lat_n - lat) / dati.dlat);
-        if (gy < 0 || gy >= ny) continue;
-        for (var c = 0; c < nx; c++) {
-          if (!colore(gy * nx + c, out)) continue;
-          var o = 4 * (r * nx + c);
-          px[o] = out[0]; px[o + 1] = out[1]; px[o + 2] = out[2]; px[o + 3] = out[3];
+        var gy = Math.max(0, Math.min(ny - 1, (dati.lat_n - lat) / dati.dlat)), y0 = Math.floor(gy), wy = pesiB(gy - y0);
+        for (var c = 0; c < W; c++) {
+          var gx = Math.max(0, Math.min(nx - 1, (c + 0.5) / F - 0.5)), x0 = Math.floor(gx), wx = pesiB(gx - x0);
+          var o = 4 * (r * W + c), sr = 0, sg = 0, sb = 0, sa = 0;
+          if (categorico) for (var z0 = 0; z0 <= ncat; z0++) punt[z0] = 0;
+          for (var j = 0; j < 4; j++) {
+            var yy = Math.min(ny - 1, Math.max(0, y0 - 1 + j));
+            for (var k = 0; k < 4; k++) {
+              var xx = Math.min(nx - 1, Math.max(0, x0 - 1 + k)), q = yy * nx + xx, w = wx[k] * wy[j];
+              if (categorico) { punt[cat[q]] += w; rapp[cat[q]] = q; }
+              else { var aa = ca[q] * w; sr += cr[q] * aa; sg += cg[q] * aa; sb += cb[q] * aa; sa += aa; }
+            }
+          }
+          if (categorico) {
+            var best = 0;
+            for (var z1 = 1; z1 <= ncat; z1++) if (punt[z1] > punt[best]) best = z1;
+            if (best === 0) continue;
+            var qb = rapp[best];
+            px[o] = cr[qb]; px[o + 1] = cg[qb]; px[o + 2] = cb[qb]; px[o + 3] = ca[qb];
+          } else {
+            if (sa <= 0.5) continue;
+            px[o] = sr / sa; px[o + 1] = sg / sa; px[o + 2] = sb / sa; px[o + 3] = sa;
+          }
         }
       }
       ctx.putImageData(img, 0, 0);
@@ -390,9 +443,9 @@
     }
     var confini = L.latLngBounds([dati.lat_n - (dati.ny - 1) * dati.dlat - dati.dlat / 2, dati.lon0 - dati.dlon / 2],
                                  [dati.lat_n + dati.dlat / 2, dati.lon0 + (dati.nx - 1) * dati.dlon + dati.dlon / 2]);
-    function celle(nome, colore) {
-      var ov = L.imageOverlay(immagineCelle(colore), confini, {opacity: 0.6, className: "neve-celle", zIndex: 310});
-      ov._aggiorna = function () { ov.setUrl(immagineCelle(colore)); };
+    function celle(nome, colore, categorico) {
+      var ov = L.imageOverlay(immagineCelle(colore, categorico), confini, {opacity: 0.6, className: "neve-celle", zIndex: 310});
+      ov._aggiorna = function () { ov.setUrl(immagineCelle(colore, categorico)); };
       ov._nome = nome;
       return ov;
     }
@@ -442,7 +495,7 @@
         var c = dati.fen.cat[stato.ora * dati.N + i];
         if (!c) return false;
         var k = COLORI_FEN[c]; out[0] = k[0]; out[1] = k[1]; out[2] = k[2]; out[3] = 255; return true;
-      });
+      }, true);
       lvFenomeni.setOpacity(0.75);
     }
 
@@ -483,7 +536,7 @@
       var b = dati.migliore ? dati.migliore[stato.ora * dati.N + i] : 255;
       if (b === 255) return false;
       var c = COLORI_MODELLI[b]; out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = 255; return true;
-    });
+    }, true);
     var LUT_S = rampa(["#fde8d6", "#f7b97e", "#ec7c3b", "#c4471a", "#8a2a0f"]);
     var lvSpread = celle("spread", function (i, out) {
       var s = dati.spread ? dati.spread[stato.ora * dati.N + i] : 255;
@@ -534,7 +587,7 @@
         (s.fondovalle ? " · fondovalle: usata per tarare l'omotermia" : "") + "</span>";
       if (k < 0) return h + "<br><span class='neve-nota'>ora non osservata</span>";
       h += "<br>temperatura osservata " + f1(oss.t ? oss.t[k][j] : null) +
-           (oss.tw[k][j] !== null && oss.tw[k][j] !== undefined ? " · bulbo umido " + f1(oss.tw[k][j]) : "");
+           (oss.tw[k][j] !== null && oss.tw[k][j] !== undefined ? " · bulbo umido " + (oss.tw_stimato && oss.tw_stimato[k][j] ? "≈ " + f1(oss.tw[k][j]) + " <span class='n'>(umidità dalle stazioni vicine)</span>" : f1(oss.tw[k][j])) : "");
       if (oss.mod) {
         h += "<br><span class='neve-nota'>temperatura dei modelli qui:</span>";
         var righe = dati.modelli.map(function (m) {
@@ -588,8 +641,8 @@
       // tutti i valori in un punto, per il riquadro informativo
       valori: function (lat, lon) {
         var gg = dati.gxy(lat, lon), out = {limiti: {}, pesi: {}};
-        dati.modelli.forEach(function (m) { out.limiti[m.id] = dati.campo(dati.lim[m.id], stato.ora, gg[0], gg[1], 20); });
-        out.misto = dati.campo(dati.lim.misto, stato.ora, gg[0], gg[1], 20);
+        dati.modelli.forEach(function (m) { out.limiti[m.id] = dati.campoLiscio(dati.lim[m.id], stato.ora, gg[0], gg[1], 20); });
+        out.misto = dati.campoLiscio(dati.lim.misto, stato.ora, gg[0], gg[1], 20);
         out.omo = dati.campo(dati.omo, stato.ora, gg[0], gg[1], 10);
         out.prec = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
         out.spread = dati.campo(dati.spread, stato.ora, gg[0], gg[1], 20);
@@ -728,5 +781,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.7"};
+  global.NeveNordItalia = {crea: crea, versione: "1.8"};
 })(window);
