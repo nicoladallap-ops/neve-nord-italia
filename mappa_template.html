@@ -326,6 +326,7 @@
         : dz >= 0 ? "neve al suolo: terreno " + m(dz) + " sopra il limite" : "pioggia al suolo: limite " + m(-dz) + " sopra il terreno") + "</td></tr>";
     }
     if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;di cui omotermia</td><td>−" + m(v.omo) + "</td></tr>";
+    if (fonte === "misto" && v.ritocco === v.ritocco && Math.abs(v.ritocco) >= 20) h += "<tr><td>&nbsp;&nbsp;di cui ritocco con le stazioni vicine</td><td>" + (v.ritocco > 0 ? "+" : "−") + m(Math.abs(v.ritocco)) + "</td></tr>";
     if (ff && Lf === Lf) h += "<tr><td>&nbsp;&nbsp;fascia mista</td><td>" + m(Lf - ff[1]) + " – " + m(Lf + ff[0]) + "</td></tr>";
     var at = fonte === "misto" ? neve.attecchimento(punto.lat, punto.lng) : null;
     if (at && at.P >= 0.1) h += "<tr><td>&nbsp;&nbsp;imbianca da circa" + (Math.abs(at.dS) >= 15 ? (at.dS > 0 ? " (versante al sole)" : " (versante in ombra)") : "") + "</td><td>" + m(at.quota) + "</td></tr>";

@@ -82,6 +82,7 @@
     this.spread = u8(C.spread);
     this.incertezza = u8(C.incertezza);
     this.fasciaSu = u8(C.fascia_su);
+    this.rit = u8(C.ritocco);
     this.fasciaGiu = u8(C.fascia_giu);
     this.soglie = D.affidabilita || {alta: 120, media: 250};
     this.migliore = u8(C.migliore);
@@ -593,6 +594,7 @@
         out.prec = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
         out.spread = dati.campo(dati.spread, stato.ora, gg[0], gg[1], 20);
         out.incertezza = dati.incertezza ? dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10) : NaN;
+        out.ritocco = dati.rit ? dati.campo(dati.rit, stato.ora, gg[0], gg[1], 10) - 1270 : NaN;
         var x = Math.round(gg[0]), y = Math.round(gg[1]);
         if (x >= 0 && y >= 0 && x < dati.nx && y < dati.ny && dati.migliore) {
           var b = dati.migliore[stato.ora * dati.N + y * dati.nx + x];
@@ -675,6 +677,8 @@
       if (stato.fonte === "misto") {
         var o = dati.campo(dati.omo, stato.ora, gg[0], gg[1], 10);
         if (o === o && o >= 20) h += " <span class='n'>(omotermia −" + mm(o) + ")</span>";
+        var rt = dati.rit ? dati.campo(dati.rit, stato.ora, gg[0], gg[1], 10) - 1270 : NaN;
+        if (rt === rt && Math.abs(rt) >= 20) h += " <span class='n'>(stazioni vicine " + (rt > 0 ? "+" : "−") + mm(Math.abs(rt)) + ")</span>";
       }
       if (stato.fonte === "misto" && dati.incertezza) {
         var u = dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10);

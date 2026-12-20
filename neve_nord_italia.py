@@ -59,6 +59,8 @@ OMO_MOLTIPLICATORE = (0.5, 1.5)   # quanto le stazioni di fondovalle possono cam
 SIGMA_OSS_KM = 15.0       # raggio delle zone in cui le stazioni misurano il limite
 Q_OSS_MAX = 0.8           # quanto, al massimo, il limite misurato sposta la mappa nelle ore passate
 TAU_MEMORIA = 36.0        # ore: memoria della verifica dei modelli (le esecuzioni di 2-3 giorni fa contano ancora)
+RITOCCO_SIGMA_KM = 6.0    # raggio del ritocco finale attorno a ogni stazione
+RITOCCO_MAX = 400.0       # m: spostamento massimo del ritocco finale
 OMO_MAX = 700.0           # m: abbassamento massimo per omotermia (oltre, meglio fidarsi delle stazioni)
 MARGINE_SUOLO = 40.0      # m: limite entro 40 m dal terreno del modello = "la neve arriva al suolo del modello"
 COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
@@ -552,6 +554,51 @@ def limite_dalle_stazioni(xy_c, xy_s, z_s, TW, usa, bagnato):
         L[k] = np.where(ok, Lk, np.nan)
         gam[k] = np.where(ok, -b, np.nan)
     return L, q, gam
+
+
+def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape):
+    """Ultimo ritocco del limite finale (gia' con l'omotermia) con TUTTE le stazioni, anche di fondovalle,
+    mentre precipita: con l'aria rimescolata e quasi satura ogni stazione dice cosa cade alla sua quota,
+    quindi da' un limite puntuale z + (bulbo umido - 1,3)/gradiente. Contano di piu' le stazioni vicine
+    al limite (poca estrapolazione). La differenza con la mappa si allarga a ~6 km attorno a ogni stazione,
+    con prudenza dove le stazioni sono poche; l'ultima ora prosegue e si spegne in circa 6 ore.
+    Restituisce lo spostamento [ora, y, x] (m) e il numero di stazioni usate adesso."""
+    nore = len(ore)
+    rit = np.zeros((nore, xy_c.shape[0]), np.float32)
+    fid = np.zeros((nore, xy_c.shape[0]), np.float32)
+    if not len(stazioni):
+        return rit.reshape((nore,) + shape), fid.reshape((nore,) + shape), 0
+    lat = np.array([s_["lat"] for s_ in stazioni]); lon = np.array([s_["lon"] for s_ in stazioni])
+    z = np.array([s_["quota"] for s_ in stazioni], float)
+    K = _nucleo(xy_c, km(lat, lon), RITOCCO_SIGMA_KM)
+    Ls, Ps = campiona(misto, lat, lon), campiona(np.nan_to_num(prec), lat, lon)
+    ultimo, usate = None, 0
+    for h, t in enumerate(ore):
+        if t > t0 or t not in ore_oss:
+            continue
+        k = ore_oss.index(t)
+        p_st = A["P"][k]
+        tw = np.where(np.isfinite(A["TW"][k]), A["TW"][k], np.where(np.nan_to_num(p_st) >= 0.2, A["T"][k] - 0.5, np.nan))
+        bagnato = (Ps[h] >= 0.3) | (np.nan_to_num(p_st) >= 0.2)
+        Lp = z + (tw - TW_NEVE) / GAMMA_TW                       # limite puntuale dalla stazione
+        dist = np.abs(Lp - z)
+        ok = bagnato & np.isfinite(Lp) & np.isfinite(Ls[h]) & np.isfinite(z) & (dist <= 600)
+        if ok.sum() < 3:
+            continue
+        w = np.where(ok, np.exp(-dist / 400.0), 0.0).astype(np.float32)
+        r = np.where(ok, np.clip(Lp - Ls[h], -500, 500), 0.0).astype(np.float32)
+        num, den = K @ (w * r), K @ w
+        rit[h] = np.clip(num / (den + 0.3), -RITOCCO_MAX, RITOCCO_MAX)
+        fid[h] = den / (den + 0.3)
+        ultimo = h
+        if t == t0 or h == max(i for i, tt in enumerate(ore) if tt <= t0):
+            usate = int(ok.sum())
+    if ultimo is not None and (t0 - ore[ultimo]).total_seconds() <= 3 * 3600:
+        for h, t in enumerate(ore):
+            if h > ultimo:
+                dec = np.exp(-(t - ore[ultimo]).total_seconds() / 3600 / TAU_CORREZIONE)
+                rit[h], fid[h] = rit[ultimo] * dec, fid[ultimo] * dec
+    return rit.reshape((nore,) + shape), fid.reshape((nore,) + shape), usate
 
 
 def memoria_verifica(t0, tabella):
@@ -1057,6 +1104,15 @@ def esegui(cartella=".", apri=True):
             print(f"  abbassamento dove precipita: mediana {np.nanmedian(omo[bag]):.0f} m, 95% dei punti entro "
                   f"{np.nanpercentile(omo[bag], 95):.0f} m, massimo {np.nanmax(omo):.0f} m (tetto {OMO_MAX:.0f} m)")
     omo_staz = set(int(j) for j in info_omo["stazioni"])
+    # ritocco finale con tutte le stazioni (anche di fondovalle) mentre precipita
+    ritocco, fid_rit, n_rit = ritocco_stazioni(misto, prec_m, ore, t0, stazioni, A, ore_oss, xy_c, LAT.shape)
+    misto = np.where(np.isfinite(misto), misto + ritocco, np.nan).astype(np.float32)
+    incertezza = np.where(np.isfinite(incertezza), incertezza * np.sqrt(1 - 0.5 * fid_rit), np.nan).astype(np.float32)
+    if np.abs(ritocco).max() >= 1:
+        k0_ = ore.index(t0)
+        mosse = np.abs(ritocco[k0_]) >= 20
+        print(f"  ritocco con tutte le stazioni dove precipita: {n_rit} stazioni adesso; "
+              + (f"limite spostato in {int(mosse.sum())} celle, in media {ritocco[k0_][mosse].mean():+.0f} m" if mosse.any() else "spostamenti sotto i 20 m"))
 
     # 7. vento: stau, sottovento, riparo
     print("\n7) Vento: stau, sottovento e riparo")
@@ -1113,7 +1169,7 @@ def esegui(cartella=".", apri=True):
     # 10. esportazione
     print("\n9) Mappa")
     dati = esporta(ore, t0, modelli, per_modello, misto, omo, prec_m, spread, migliore, pesi_ora, stazioni, libera,
-                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen, base, incertezza, fascia)
+                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen, base, incertezza, fascia, ritocco)
     html = scrivi_html(dati)
     print(f"  {html}  ({os.path.getsize(html) / 1e6:.1f} MB)   tempo totale {time.time() - t_inizio:.0f} s")
     D.pulisci_cache()
@@ -1123,7 +1179,7 @@ def esegui(cartella=".", apri=True):
             webbrowser.open("file://" + os.path.abspath(html))
         except Exception:
             pass
-    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "incertezza": incertezza, "fascia": fascia, "base": base, "tabella": tabella,
+    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "incertezza": incertezza, "fascia": fascia, "ritocco": ritocco, "base": base, "tabella": tabella,
             "stazioni": stazioni, "libera": libera, "localita": righe, "html": html}
 
 
@@ -1333,7 +1389,7 @@ def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None, incer
 
 
 def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, pesi_ora, stazioni, libera, residuo, A,
-            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None, base=None, incertezza=None, fascia=None):
+            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None, base=None, incertezza=None, fascia=None, ritocco=None):
     g = D.GRIGLIA
     campi_lim = {"misto": b64(codifica(misto, 20))}
     for m in modelli:
@@ -1369,7 +1425,8 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
                      "corsa_testo": ora_testo(per_modello[m["id"]]["mod"]["corsa"]), "sfidante": bool(m.get("sfidante"))}
                     for m in modelli],
         "base": base or {"modo": "miscela", "id": None, "nome": None},
-        "campi": {"lim": campi_lim, "omo": b64(codifica(omo, 10)), "prec": b64(codifica(prec, 0.1)),
+        "campi": {"lim": campi_lim, "omo": b64(codifica(omo, 10)),
+                  "ritocco": b64(codifica(ritocco + 1270, 10)) if ritocco is not None else None, "prec": b64(codifica(prec, 0.1)),
                   "spread": b64(codifica(spread, 20)), "migliore": b64(migliore), "pesi": pesi,
                   "incertezza": b64(codifica(incertezza, 10)) if incertezza is not None else None,
                   "fascia_su": b64(codifica(fascia["su"], 10)) if fascia is not None else None,
