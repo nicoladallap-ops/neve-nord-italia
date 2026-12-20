@@ -573,6 +573,9 @@ def _anagrafica_salvata(rete):
                  "lon": float(r["lon"]), "quota": float(r["quota"])} for r in csv.DictReader(f, delimiter=";")]
 
 
+UR_MAX_BULBO = 97.0       # % di umidita' massima usata per il bulbo umido delle stazioni
+
+
 def tutte_le_stazioni(ore, base_mt=MT_BASE):
     """Stazioni delle tre reti e osservazioni orarie (T, UR, bulbo umido, pioggia) alle ore indicate.
     Restituisce (elenco stazioni, dizionario di array [ora, stazione])."""
@@ -668,7 +671,9 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
     z = np.array([s["quota"] for s in stazioni], dtype=float)
     ok = ~np.isnan(A["T"]) & ~np.isnan(A["UR"])
     if ok.any():
-        td = rugiada(np.where(ok, A["T"], 0.0), np.where(ok, A["UR"], 50.0))
+        # i sensori professionali sotto precipitazione si saturano al 100% (bulbo umido = temperatura), le Davis
+        # restano verso il 95-97%: per avere reti confrontabili l'umidita' si limita al 97%
+        td = rugiada(np.where(ok, A["T"], 0.0), np.where(ok, np.minimum(A["UR"], UR_MAX_BULBO), 50.0))
         A["TW"] = np.where(ok, bulbo_umido(np.where(ok, A["T"], 0.0), td, np.broadcast_to(z, A["T"].shape)), np.nan)
     return stazioni, A
 

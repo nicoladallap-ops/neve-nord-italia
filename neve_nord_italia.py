@@ -61,6 +61,10 @@ Q_OSS_MAX = 0.8           # quanto, al massimo, il limite misurato sposta la map
 TAU_MEMORIA = 36.0        # ore: memoria della verifica dei modelli (le esecuzioni di 2-3 giorni fa contano ancora)
 RITOCCO_SIGMA_KM = 6.0    # raggio del ritocco finale attorno a ogni stazione
 RITOCCO_MAX = 400.0       # m: spostamento massimo del ritocco finale
+RITOCCO_DIST_MAX = 500.0  # m: estrapolazione massima del limite dalla quota della stazione
+RITOCCO_VICINANZA = 600.0 # m: si usano le stazioni la cui quota e' entro 600 m dal limite della mappa
+RITOCCO_SCALA = 250.0     # m: peso exp(-|quota stazione - limite| / 250 m)
+GAMMA_MIN = 0.003         # °C/m: gradiente minimo del bulbo umido (colonna quasi isoterma)
 OMO_MAX = 700.0           # m: abbassamento massimo per omotermia (oltre, meglio fidarsi delle stazioni)
 MARGINE_SUOLO = 40.0      # m: limite entro 40 m dal terreno del modello = "la neve arriva al suolo del modello"
 COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
@@ -556,11 +560,12 @@ def limite_dalle_stazioni(xy_c, xy_s, z_s, TW, usa, bagnato):
     return L, q, gam
 
 
-def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape):
+def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape, gam=None):
     """Ultimo ritocco del limite finale (gia' con l'omotermia) con TUTTE le stazioni, anche di fondovalle,
     mentre precipita: con l'aria rimescolata e quasi satura ogni stazione dice cosa cade alla sua quota,
-    quindi da' un limite puntuale z + (bulbo umido - 1,3)/gradiente. Contano di piu' le stazioni vicine
-    al limite (poca estrapolazione). La differenza con la mappa si allarga a ~6 km attorno a ogni stazione,
+    quindi da' un limite puntuale z + (bulbo umido - 1,3)/gradiente, con il gradiente locale (piccolo con
+    la colonna vicina a 0 °C: li' le stazioni lontane dal limite non servono). Contano molto di piu' le
+    stazioni la cui quota e' vicina al limite della mappa in quel punto. La differenza con la mappa si allarga a ~6 km attorno a ogni stazione,
     con prudenza dove le stazioni sono poche; l'ultima ora prosegue e si spegne in circa 6 ore.
     Restituisce lo spostamento [ora, y, x] (m) e il numero di stazioni usate adesso."""
     nore = len(ore)
@@ -572,6 +577,7 @@ def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape):
     z = np.array([s_["quota"] for s_ in stazioni], float)
     K = _nucleo(xy_c, km(lat, lon), RITOCCO_SIGMA_KM)
     Ls, Ps = campiona(misto, lat, lon), campiona(np.nan_to_num(prec), lat, lon)
+    Gs = campiona(gam, lat, lon) if gam is not None else np.full(Ls.shape, GAMMA_TW)
     ultimo, usate = None, 0
     for h, t in enumerate(ore):
         if t > t0 or t not in ore_oss:
@@ -580,12 +586,16 @@ def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape):
         p_st = A["P"][k]
         tw = np.where(np.isfinite(A["TW"][k]), A["TW"][k], np.where(np.nan_to_num(p_st) >= 0.2, A["T"][k] - 0.5, np.nan))
         bagnato = (Ps[h] >= 0.3) | (np.nan_to_num(p_st) >= 0.2)
-        Lp = z + (tw - TW_NEVE) / GAMMA_TW                       # limite puntuale dalla stazione
-        dist = np.abs(Lp - z)
-        ok = bagnato & np.isfinite(Lp) & np.isfinite(Ls[h]) & np.isfinite(z) & (dist <= 600)
+        g_ = np.clip(np.where(np.isfinite(Gs[h]), Gs[h], GAMMA_TW), GAMMA_MIN, GAMMA_TW)
+        # limite puntuale dalla stazione (estrapolazione al massimo di 500 m dalla sua quota)
+        Lp = z + np.clip((tw - TW_NEVE) / g_, -RITOCCO_DIST_MAX, RITOCCO_DIST_MAX)
+        # contano le stazioni la cui quota e' vicina al limite della mappa li': sono quelle che dicono se
+        # la mappa sbaglia (una stazione 700 m sopra o sotto il limite dice poco su dove sta)
+        vic = np.abs(z - Ls[h])
+        ok = bagnato & np.isfinite(Lp) & np.isfinite(Ls[h]) & np.isfinite(z) & (vic <= RITOCCO_VICINANZA)
         if ok.sum() < 3:
             continue
-        w = np.where(ok, np.exp(-dist / 400.0), 0.0).astype(np.float32)
+        w = np.where(ok, np.exp(-vic / RITOCCO_SCALA), 0.0).astype(np.float32)
         r = np.where(ok, np.clip(Lp - Ls[h], -500, 500), 0.0).astype(np.float32)
         num, den = K @ (w * r), K @ w
         rit[h] = np.clip(num / (den + 0.3), -RITOCCO_MAX, RITOCCO_MAX)
@@ -1104,16 +1114,6 @@ def esegui(cartella=".", apri=True):
             print(f"  abbassamento dove precipita: mediana {np.nanmedian(omo[bag]):.0f} m, 95% dei punti entro "
                   f"{np.nanpercentile(omo[bag], 95):.0f} m, massimo {np.nanmax(omo):.0f} m (tetto {OMO_MAX:.0f} m)")
     omo_staz = set(int(j) for j in info_omo["stazioni"])
-    # ritocco finale con tutte le stazioni (anche di fondovalle) mentre precipita
-    ritocco, fid_rit, n_rit = ritocco_stazioni(misto, prec_m, ore, t0, stazioni, A, ore_oss, xy_c, LAT.shape)
-    misto = np.where(np.isfinite(misto), misto + ritocco, np.nan).astype(np.float32)
-    incertezza = np.where(np.isfinite(incertezza), incertezza * np.sqrt(1 - 0.5 * fid_rit), np.nan).astype(np.float32)
-    if np.abs(ritocco).max() >= 1:
-        k0_ = ore.index(t0)
-        mosse = np.abs(ritocco[k0_]) >= 20
-        print(f"  ritocco con tutte le stazioni dove precipita: {n_rit} stazioni adesso; "
-              + (f"limite spostato in {int(mosse.sum())} celle, in media {ritocco[k0_][mosse].mean():+.0f} m" if mosse.any() else "spostamenti sotto i 20 m"))
-
     # 7. vento: stau, sottovento, riparo
     print("\n7) Vento: stau, sottovento e riparo")
     vento = effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m, stazioni, A, ore_oss, ore_ver)
@@ -1162,6 +1162,20 @@ def esegui(cartella=".", apri=True):
     if bag.any():
         print(f"  fascia mista dove precipita: tipicamente da {np.median(fascia['giu'][bag]):.0f} m sotto a "
               f"{np.median(fascia['su'][bag]):.0f} m sopra il limite (più larga con la colonna vicina a 0 °C)")
+
+    # gradiente locale del bulbo umido attorno al limite, dallo spessore della fascia mista: piccolo con la
+    # colonna vicina a 0 °C (li' il bulbo umido cambia poco con la quota)
+    gam_locale = np.clip((TW_PIOGGIA - TW_SOLO_NEVE) / (fascia["su"] + fascia["giu"]), GAMMA_MIN, GAMMA_TW)
+    # ritocco finale con tutte le stazioni (anche di fondovalle) mentre precipita
+    ritocco, fid_rit, n_rit = ritocco_stazioni(misto, prec_m, ore, t0, stazioni, A, ore_oss, xy_c, LAT.shape, gam_locale)
+    misto = np.where(np.isfinite(misto), misto + ritocco, np.nan).astype(np.float32)
+    incertezza = np.where(np.isfinite(incertezza), incertezza * np.sqrt(1 - 0.5 * fid_rit), np.nan).astype(np.float32)
+    if np.abs(ritocco).max() >= 1:
+        k0_ = ore.index(t0)
+        mosse = np.abs(ritocco[k0_]) >= 20
+        print(f"  ritocco con tutte le stazioni dove precipita: {n_rit} stazioni adesso; "
+              + (f"limite spostato in {int(mosse.sum())} celle, in media {ritocco[k0_][mosse].mean():+.0f} m" if mosse.any() else "spostamenti sotto i 20 m"))
+
 
     # 9. tabella delle localita'
     righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento, fen, incertezza, fascia)
