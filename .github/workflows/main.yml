@@ -39,7 +39,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
-          for f in stazioni/rappresentativita.csv stazioni/anagrafica_*.csv stazioni/verifica_pluviometri.csv; do
+          for f in stazioni/rappresentativita.csv stazioni/anagrafica_*.csv stazioni/verifica_pluviometri.csv stazioni/verifica_modelli.csv; do
             [ -f "$f" ] && git add "$f"
           done
           git add -A -- ':(glob)stazioni/osservazioni/meteo4_*.csv' || true
