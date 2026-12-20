@@ -81,6 +81,8 @@
     this.prec = u8(C.prec);
     this.spread = u8(C.spread);
     this.incertezza = u8(C.incertezza);
+    this.fasciaSu = u8(C.fascia_su);
+    this.fasciaGiu = u8(C.fascia_giu);
     this.soglie = D.affidabilita || {alta: 120, media: 250};
     this.migliore = u8(C.migliore);
     this.pesi = {};
@@ -189,6 +191,12 @@
     return (z[o] * (1 - fx) + z[o + 1] * fx) * (1 - fy) + (z[o + g.nx] * (1 - fx) + z[o + g.nx + 1] * fx) * fy;
   };
   // limite neve (m) per la fonte scelta (la miscela contiene gia' l'omotermia)
+  Dati.prototype.fascia = function (h, gx, gy) {
+    // meta' superiore e inferiore della fascia mista (m) nella cella piu' vicina
+    var x = Math.min(this.nx - 1, Math.max(0, Math.round(gx))), y = Math.min(this.ny - 1, Math.max(0, Math.round(gy)));
+    var o = h * this.N + y * this.nx + x, a = this.fasciaSu[o], b = this.fasciaGiu[o];
+    return [a === 255 ? 145 : a * 10, b === 255 ? 127 : b * 10];
+  };
   Dati.prototype.limite = function (fonte, ora, gx, gy) {
     var L;
     if (fonte === "migliore") {
@@ -238,7 +246,7 @@
   function crea(map, D, opz) {
     opz = opz || {};
     var dati = new Dati(D), quote = new Quote(opz.quote === undefined ? "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png" : opz.quote);
-    var stato = {ora: opz.ora || 0, fonte: opz.fonte || "misto", opacita: opz.opacita || 0.72, linea: true, fonteQuote: "?", cursore: opz.cursore !== false, vista: opz.vista || "limite"};
+    var stato = {ora: opz.ora || 0, fonte: opz.fonte || "misto", opacita: opz.opacita || 0.72, linea: true, fascia: opz.fascia !== false, fonteQuote: "?", cursore: opz.cursore !== false, vista: opz.vista || "limite"};
     var ZMAX_Q = 15;
 
     var Livello = L.GridLayer.extend({
@@ -323,9 +331,11 @@
       if (!g || g.vuoto || !g.z) { ctx.clearRect(0, 0, 256, 256); return; }
       if (stato.vista === "cm") { dipingiCm(t); return; }
       var img = ctx.createImageData(256, 256), px = img.data, z = g.z, v = new Float32Array(65536), col = [0, 0, 0];
+      var fs = new Float32Array(65536), fg = new Float32Array(65536), conFascia = stato.fascia && dati.fasciaSu && dati.fasciaGiu;
       for (var p = 0; p < 65536; p++) {
         var Lm = dati.limite(stato.fonte, stato.ora, g.gx[p], g.gy[p]);
         v[p] = z[p] - Lm;
+        if (conFascia) { var ff = dati.fascia(stato.ora, g.gx[p], g.gy[p]); fs[p] = ff[0]; fg[p] = ff[1]; }
       }
       for (var r = 0; r < 256; r++) for (var c = 0; c < 256; c++) {
         var q = r * 256 + c, o = 4 * q, val = v[q];
@@ -336,7 +346,14 @@
             px[o] = 29; px[o + 1] = 28; px[o + 2] = 26; px[o + 3] = 255; continue;
           }
         }
-        coloreDistanza(val, col, 0);
+        if (conFascia && val < fs[q] && val > -fg[q]) {
+          // fascia mista: righe oblique verdi e azzurre chiare (pioggia e neve insieme); verso la neve
+          // le righe azzurre si allargano
+          var u = (val + fg[q]) / (fs[q] + fg[q]), blu = ((r + c) & 7) < 2 + Math.round(4 * u);
+          px[o] = blu ? 120 : 150; px[o + 1] = blu ? 170 : 205; px[o + 2] = blu ? 235 : 135; px[o + 3] = 255;
+          continue;
+        }
+        coloreDistanza(conFascia ? (val >= 0 ? val - fs[q] : val + fg[q]) : val, col, 0);
         px[o] = col[0]; px[o + 1] = col[1]; px[o + 2] = col[2]; px[o + 3] = 255;
       }
       ctx.putImageData(img, 0, 0);
@@ -561,6 +578,9 @@
       legendaCm: {soglie: SOGLIE_CM, nomi: NOMI_CM, colori: ["#efe9f6", "#dcd0ec", "#c6b3e0", "#ae94d2", "#9575c2", "#7c58b0", "#643f9b", "#4d2b82", "#361a63"]},
       cursore: function (b) { stato.cursore = !!b; if (!b) cur.style.display = "none"; },
       linea: function (b) { stato.linea = !!b; ridipingi(); },
+      fascia: function (b) { if (b === undefined) return stato.fascia; stato.fascia = !!b; ridipingi(); },
+      attecchimento: function (lat, lon) { return attecchimento(lat, lon); },
+      fasciaPunto: function (lat, lon) { var gg = dati.gxy(lat, lon); return dati.fasciaSu ? dati.fascia(stato.ora, gg[0], gg[1]) : null; },
       opacita: function (o) { stato.opacita = o; livello.setOpacity(o); },
       fonteQuote: function () { return stato.fonteQuote; },
       aggiornaCelle: function () { [lvMigliore, lvSpread, lvAffidabilita, lvPrec].forEach(function (l) { if (map.hasLayer(l)) l._aggiorna(); }); },
@@ -591,6 +611,38 @@
       classeAffidabilita: function (u) { return u <= dati.soglie.alta ? "alta" : u <= dati.soglie.media ? "media" : "bassa"; }
     };
     // ---------------------------------------------------------------- cursore: quota del punto e limite
+    // pendenza ed esposizione del versante sotto il punto (dal tassello del terreno gia' caricato)
+    function pendioEsposizione(lat, lon) {
+      var zm = map.getZoom(), pt = map.project([lat, lon], zm), tx = Math.floor(pt.x / 256), ty = Math.floor(pt.y / 256);
+      var t = livello._tiles[tx + ":" + ty + ":" + zm];
+      if (!(t && t.el._g && t.el._g.z)) return null;
+      var Z = t.el._g.z, c = Math.min(254, Math.max(1, Math.floor(pt.x - tx * 256))), r = Math.min(254, Math.max(1, Math.floor(pt.y - ty * 256)));
+      var mpp = 40075016.686 * Math.cos(lat * Math.PI / 180) / (256 * Math.pow(2, zm));
+      var gx = (Z[r * 256 + c + 1] - Z[r * 256 + c - 1]) / (2 * mpp), gy = (Z[(r + 1) * 256 + c] - Z[(r - 1) * 256 + c]) / (2 * mpp);
+      var gm = Math.sqrt(gx * gx + gy * gy);
+      if (!(gm === gm)) return null;
+      return {pendenza: Math.atan(gm), sud: gm > 1e-6 ? -gy / gm : 0};    // sud = +1 versante a sud, -1 a nord
+    }
+    var ATT_SOLE = 60;            // m: di giorno, versante ripido al sole / in ombra
+    function oraLocale(h) {
+      try { return +new Date(D.ore[h].utc).toLocaleString("it-IT", {timeZone: "Europe/Rome", hour: "2-digit", hour12: false}); }
+      catch (e) { return (new Date(D.ore[h].utc).getUTCHours() + 1) % 24; }
+    }
+    // quota da cui la neve attecchisce (imbianca): con precipitazione debole serve aria piu' fredda (bordo
+    // alto della fascia mista), con precipitazione forte imbianca vicino al limite; di giorno i versanti
+    // ripidi al sole imbiancano piu' in alto, quelli in ombra piu' in basso
+    function attecchimento(lat, lon) {
+      var gg = dati.gxy(lat, lon), Lm = dati.limite(stato.fonte, stato.ora, gg[0], gg[1]);
+      if (Lm !== Lm) return null;
+      var ff = dati.fasciaSu ? dati.fascia(stato.ora, gg[0], gg[1]) : [145, 127];
+      var P = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
+      if (P !== P) P = 0;
+      var dP = ff[0] * Math.min(1, Math.max(0, (1.5 - P) / 1.0));
+      var ora = oraLocale(stato.ora), giorno = ora >= 10 && ora <= 14 ? 1 : (ora >= 8 && ora <= 16 ? 0.5 : 0);
+      var pe = pendioEsposizione(lat, lon), dS = 0;
+      if (pe && giorno > 0) dS = giorno * ATT_SOLE * Math.max(-1, Math.min(1, Math.sin(pe.pendenza) * pe.sud / Math.sin(25 * Math.PI / 180)));
+      return {quota: Lm + dP + dS, dP: dP, dS: dS, P: P};
+    }
     function quotaTerreno(lat, lon) {
       // dal tassello gia' caricato sotto il punto, se c'e'
       var z = map.getZoom(), pt = map.project([lat, lon], z), tx = Math.floor(pt.x / 256), ty = Math.floor(pt.y / 256);
@@ -628,10 +680,15 @@
         var u = dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10);
         if (u === u) h += " <span class='n'>· affidabilità " + classeAffidabilita(u) + " (± " + mm(u) + ")</span>";
       }
-      var d = z - Lm;
-      h += "<br>" + (d >= 0 ? "neve: " + mm(d) + " sopra il limite" : "pioggia: " + mm(-d) + " sotto il limite");
+      var d = z - Lm, ff = stato.fascia && dati.fasciaSu ? dati.fascia(stato.ora, gg[0], gg[1]) : [0, 0];
+      var cosa = d >= ff[0] ? "neve" : (d > -ff[1] ? "fascia mista (neve bagnata o mista a pioggia)" : "pioggia");
+      h += "<br>" + cosa + ": " + (d >= 0 ? mm(d) + " sopra il limite" : mm(-d) + " sotto il limite");
       var p = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
       h += p === p && p >= 0.1 ? " <span class='n'>· " + p.toFixed(1).replace(".", ",") + " mm/h</span>" : " <span class='n'>· non precipita</span>";
+      if (p === p && p >= 0.1 && stato.vista !== "cm") {
+        var at = attecchimento(ll.lat, ll.lng);
+        if (at) h += "<br><span class='n'>imbianca da circa " + mm(at.quota) + (Math.abs(at.dS) >= 15 ? (at.dS > 0 ? " (versante al sole)" : " (versante in ombra)") : "") + "</span>";
+      }
       if (stato.vista === "cm") {
         var iv = dati.intervallo(stato.ora), c = dati.cm(gg[0], gg[1], z, stato.ora);
         var fv = dati.fattoreVento(stato.ora, dati.idxOro(gg[0], gg[1]));
@@ -667,5 +724,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.6"};
+  global.NeveNordItalia = {crea: crea, versione: "1.7"};
 })(window);

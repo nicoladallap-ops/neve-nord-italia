@@ -124,3 +124,20 @@ def classifica(T, TW, fondo, P):
     c1 = (cat == 0) & piove & (spessore >= 500) & (np.nan_to_num(P) >= 0.5)
     cat[c1] = 1
     return cat, naso_t, naso_z, Tf, spessore
+
+
+def quota_soglia(TW, soglia, quote=None):
+    """Quota [cella] in cui il bulbo umido scende sotto la soglia scendendo dall'alto (come il limite neve):
+    NaN se e' sotto soglia fino al fondo o sopra soglia fino in cima."""
+    quote = QUOTE if quote is None else quote
+    nq, nc = TW.shape
+    caldo = np.nan_to_num(TW, nan=-99) >= soglia
+    c_any = caldo.any(0)
+    idx = nq - 1 - np.argmax(caldo[::-1], axis=0)
+    i1 = np.minimum(idx + 1, nq - 1)
+    col = np.arange(nc)
+    t0, t1 = TW[idx, col], TW[i1, col]
+    with np.errstate(all="ignore"):
+        fr = np.where((i1 > idx) & (t0 != t1), (t0 - soglia) / (t0 - t1), 0.0)
+    z = quote[idx] + np.clip(fr, 0, 1) * (quote[i1] - quote[idx])
+    return np.where(c_any & (idx < nq - 1), z, np.nan)

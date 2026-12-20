@@ -1114,8 +1114,8 @@ RUC_ANTICIPO_VERIFICA = 3   # il RUC si verifica con previsioni fatte 3 ore prim
 def storia_ruc(mod, ore, t0, base=DWD_BASE):
     """Uso moderato delle corse orarie precedenti del RUC:
       - ore passate non coperte dall'ultima corsa: dalla corsa partita un'ora prima (quasi un'analisi);
-      - temperatura per la verifica: dalle corse partite 3 ore prima, cosi' il RUC non viene premiato
-        per aver gia' visto le osservazioni;
+      - temperatura e limite per la verifica: dalle corse partite 3 ore prima, cosi' il RUC non viene
+        premiato per aver gia' visto le osservazioni;
       - prime 12 ore future: media pesata dell'ultima corsa con le due precedenti (smorza i salti).
     Modifica mod sul posto e aggiunge mod['verifica_t']."""
     g = griglia_icon(base)
@@ -1136,8 +1136,8 @@ def storia_ruc(mod, ore, t0, base=DWD_BASE):
         if t in campi and np.isfinite(campi[t]["temperature_2m"]).any():
             mod["ore"][t] = campi[t]
             aggiunte["passato"] += 1
-    # 2) temperatura per la verifica, a pari anticipo
-    mod["verifica_t"] = {}
+    # 2) temperatura e limite per la verifica, a pari anticipo
+    mod["verifica_t"], mod["verifica_campi"] = {}, {}
     a = RUC_ANTICIPO_VERIFICA
     for t in ore:
         if t > t0:
@@ -1145,11 +1145,17 @@ def storia_ruc(mod, ore, t0, base=DWD_BASE):
         c = nome(t - timedelta(hours=a))
         if c not in disponibili:
             continue
-        grezzi = _scarica_corsa(base, modello, c, [a], ["T_2M"], g)
+        grezzi = _scarica_corsa(base, modello, c, [a], ["T_2M", "TD_2M", "SNOWLMT"], g)
         v = grezzi.get(("T_2M", a))
         if v is not None and np.isfinite(v).any():
             mod["verifica_t"][t] = v - 273.15
             aggiunte["verifica"] += 1
+            td, sl = grezzi.get(("TD_2M", a)), grezzi.get(("SNOWLMT", a))
+            if td is not None and sl is not None:
+                lim = sl.copy()
+                lim[lim < -100] = np.nan
+                mod["verifica_campi"][t] = {"temperature_2m": v - 273.15, "dew_point_2m": td - 273.15,
+                                            "snowfall_height": lim, "precipitation": np.zeros_like(v)}
     # 3) media con le corse precedenti nelle prime ore future
     corsa = mod["_corsa"]
     future = [t for t in ore if t0 < t <= t0 + timedelta(hours=RUC_ORE_MEDIA) and t in mod["ore"]]
