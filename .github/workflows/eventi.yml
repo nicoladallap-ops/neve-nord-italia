@@ -1,0 +1,50 @@
+name: Scarica eventi passati
+
+# Parte da solo quando si carica o si modifica questo file o l'elenco degli eventi; si puo' anche lanciare a mano.
+# Non tocca la mappa: scrive solo in eventi/dati.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/eventi.yml"
+      - "eventi/eventi.csv"
+      - "eventi/luoghi.csv"
+      - "eventi/scarica.py"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: eventi
+  cancel-in-progress: false
+
+jobs:
+  scarica:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Scarica
+        run: |
+          if [ ! -f eventi/scarica.py ]; then echo "manca la cartella eventi: caricala e rilancia"; exit 1; fi
+          python eventi/scarica.py
+      - name: Salva
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          [ -d eventi/dati ] || exit 0
+          git add eventi/dati
+          git commit -m "eventi passati: dati" || { echo "niente da salvare"; exit 0; }
+          for prova in 1 2 3 4 5; do
+            git push && exit 0
+            git pull --rebase --autostash || git rebase --abort || true
+            sleep 10
+          done
+          echo "salvataggio non riuscito"; exit 1
