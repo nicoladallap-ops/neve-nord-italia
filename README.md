@@ -1,4 +1,4 @@
-# Limite neve – Veneto e Trentino-Alto Adige (versione 2)
+# Limite neve – Veneto e Trentino-Alto Adige (versione 2.1)
 
 Mappa: https://nicoladallap-ops.github.io/neve-nord-italia/
 
@@ -6,7 +6,9 @@ Mappa: https://nicoladallap-ops.github.io/neve-nord-italia/
 
 1. **Modelli.** Sei modelli ad alta risoluzione danno la quota neve. I pesi non sono fissi: dipendono da quanto ognuno ha sbagliato in passato e da quanto sbagliano insieme.
 2. **Aria di valle.** Sotto precipitazione i fondovalle sono più freddi dell'aria libera alla stessa quota, di circa 1-2 °C: è l'effetto della neve che fonde (omotermia) e del cuscino freddo. I modelli a 2 km lo vedono poco. Qui si prevede con quattro coefficienti che si aggiornano da soli.
-3. **Stazioni.** Tutte le stazioni correggono insieme il profilo verticale del bulbo umido. Quelle di fondovalle correggono le valli, quelle in quota l'aria libera.
+   - **Memoria della valle.** Nelle ore future ogni valle parte dallo stato misurato adesso dalle stazioni e lo perde in circa 17 ore. Se in quota arriva aria mite, metà del riscaldamento non entra: il cuscinetto regge. Se arriva aria più fredda, quasi un terzo non entra: una colonna satura e senza ricambio resta mite. Sulle cime e sui versanti aperti l'effetto è nullo.
+   - **Fermata a 0 °C.** Nelle ore future fusione ed evaporazione raffreddano la colonna fino a 0 °C e non oltre.
+3. **Stazioni.** Tutte le stazioni correggono insieme il profilo verticale del bulbo umido. Quelle di fondovalle correggono le valli, quelle in quota l'aria libera. L'umidità è limitata al 97%, perché i sensori ufficiali segnano spesso 100%. Le copie di stazioni ufficiali nella rete Meteo4 contano una volta sola.
 4. **Limite.** È la quota dove il bulbo umido supera +1,3 °C, con piccoli ritocchi per gradiente e intensità. Dallo stesso profilo vengono fascia mista, margine di errore e gelicidio.
 
 ## Come impara
@@ -43,6 +45,7 @@ Ogni ora. Se precipita, o è previsto entro 9 ore, fa il calcolo completo. Con t
 ## Limiti
 
 - Le costanti di partenza vengono da un solo periodo, 17-22 dicembre 2026: situazioni diverse (scirocco secco, irruzioni da nord, neve da addolcimento) vanno ancora viste.
+- La memoria delle valli è una sola per tutte: con i dati raccolti finora, una durata diversa da valle a valle non migliora le previsioni.
 - Tra 12 e 36 ore la mappa dipende soprattutto dai modelli: le stazioni aiutano nelle prime 10-12 ore.
 - Con la colonna quasi isoterma pochi decimi di grado spostano il limite di centinaia di metri. In quei casi conta di più la fascia mista del numero.
 - Elaborazione sperimentale, non un servizio ufficiale.
@@ -57,4 +60,4 @@ Ogni ora. Se precipita, o è previsto entro 9 ore, fa il calcolo completo. Con t
 | `nni_impara.py` | verifica e apprendimento |
 | `nni_profili.py`, `nni_vento.py` | gelicidio e lame calde; vento |
 | `aggiorna_sito.py`, `salva.sh` | giro orario su GitHub |
-| `ripasso.py` | impara dagli ultimi giorni (una volta sola, all'avvio) |
+| `ripasso.py` | facoltativo: impara dagli ultimi giorni. È lento e non serve per far funzionare la mappa |

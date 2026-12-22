@@ -40,6 +40,12 @@ GAMMA = 0.0055                                                      # °C/m, per
 CAUSE = ["aria libera", "valle, appena precipita", "valle, dopo ore di precipitazione", "valle, fusione calcolata"]
 B0 = np.array([-0.10, -1.05, -0.30, -0.21])
 SD0 = np.array([0.10, 0.25, 0.30, 0.06])
+# la valle ha memoria: una parte delle variazioni dell'aria libera non entra. Quando in quota arriva aria mite la colonna
+# diventa piu' stabile e la valle resta fredda (meta' del riscaldamento non entra); quando arriva aria fredda il
+# rimescolamento e' piu' facile, ma una colonna satura e senza ricambio ne perde comunque quasi un terzo. Lo stato di
+# partenza si perde in circa 17 ore. Valori stimati sulle stazioni di valle del 18-22 dicembre 2026 e provati su zone e
+# giorni non usati per stimarli
+MEM_CALDO, MEM_FREDDO, TAU_VALLE = 0.50, 0.30, 17.0
 PROVA_VALLE, SD_ZONA = 1.0 / 12.0, 0.8     # una zona per un'ora vale 1/12 di prova; differenze tipiche tra una zona e l'altra (°C)
 MEMORIA_EVENTI = 0.93                      # a ogni nuovo evento le prove vecchie contano il 7% in meno
 PROVA = 1.0 / 6.0                          # peso di una zona per un'ora
@@ -210,6 +216,27 @@ def impara_valle(stato, X, y, zone, ore):
         prove += 1
     stato["valle"]["A"], stato["valle"]["c"] = A.tolist(), c.tolist()
     return prove
+
+
+def fermo_a_zero(valle, aria):
+    """Fusione ed evaporazione raffreddano la valle al massimo fino a 0 °C di bulbo umido. valle: raffreddamento (°C,
+    negativo); aria: bulbo umido dell'aria libera alla stessa quota."""
+    return np.where(aria > 0, np.maximum(valle, -np.maximum(aria, 0)), np.maximum(valle, 0)).astype(np.float32)
+
+
+def bilancio_valle(partenza, aria, equilibrio, v, caldo=MEM_CALDO, freddo=MEM_FREDDO, tau=TAU_VALLE):
+    """Scarto tra aria di valle e aria libera nelle ore future [ora, quota, cella], partendo da quello misurato adesso
+    (partenza). aria: bulbo umido dell'aria libera [ora, quota, cella] con l'ora di partenza per prima; equilibrio:
+    raffreddamento a cui la valle tende con quella precipitazione; v: grado di valle [quota, cella]."""
+    e = np.float32(np.exp(-1.0 / tau))
+    a, out = partenza.astype(np.float32), []
+    for h in range(1, aria.shape[0]):
+        d = aria[h] - aria[h - 1]
+        a = a - np.where(d > 0, np.float32(caldo), np.float32(freddo)) * v * d      # l'aria nuova entra solo in parte
+        eq = fermo_a_zero(equilibrio[h], aria[h])
+        a = eq + (a - eq) * e
+        out.append(a)
+    return np.stack(out) if out else np.zeros((0,) + partenza.shape, np.float32)
 
 
 # ------------------------------------------------------------------ modelli

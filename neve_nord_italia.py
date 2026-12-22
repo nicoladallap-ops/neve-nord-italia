@@ -649,6 +649,30 @@ def precipitazione_osservata(prec_m, ore, t0, stazioni, A, ore_oss, xy_c, xy_s, 
     return P, int(con.sum())
 
 
+def togli_doppioni(stazioni, A, ultima, km_max=0.5, dz_max=40.0):
+    """La lista Meteo4 ripubblica molte stazioni di Alto Adige e Meteotrentino. Nelle ore in cui tutte e due hanno il
+    bulbo umido si tiene solo quella ufficiale; la copia resta quando l'ufficiale non ha il dato (rete ferma, niente
+    umidita'). Restituisce il numero di stazioni con almeno una lettura doppia."""
+    m4 = np.array([s["rete"] == "Meteo4" for s in stazioni])
+    if not m4.any() or m4.all():
+        return 0
+    xy = km([s["lat"] for s in stazioni], [s["lon"] for s in stazioni])
+    z = np.array([s["quota"] for s in stazioni], float)
+    uff, doppie = np.where(~m4)[0], 0
+    for j in np.where(m4)[0]:
+        d = np.hypot(*(xy[uff] - xy[j]).T)
+        i = uff[d.argmin()]
+        if d.min() > km_max or abs(z[i] - z[j]) > dz_max:
+            continue
+        via_A = np.isfinite(A["TW"][:, i]) & np.isfinite(A["TW"][:, j])
+        via_u = np.isfinite(ultima["TW"][:, j]) & (np.isfinite(ultima["TW"][:, i]) | np.isfinite(A["TW"][-1, i]))
+        for var in ("T", "UR", "TW"):
+            A[var][via_A, j] = np.nan
+            ultima[var][via_u, j] = np.nan
+        doppie += bool(via_A.any() or via_u.any())
+    return doppie
+
+
 def fusione_calcolata(ter, limite, prec):
     """Raffreddamento (°C) dell'aria di valle dovuto alla fusione, per la parte che i modelli non vedono: nelle valli
     la neve di tutta l'area fonde in un volume d'aria minore (fattore F). L'aria si rinnova in circa 6 ore."""
@@ -916,6 +940,11 @@ def esegui(cartella=".", apri=True, adesso=None, ripasso=False):
     print(f"  {ns} stazioni, {con_dati} con un dato dell'ultima ora, {int(np.isfinite(A['P']).any(0).sum())} pluviometri, "
           f"{int((v_s > 0.6).sum())} in valle")
 
+    if ns:
+        n_dop = togli_doppioni(stazioni, A, ultima)
+        if n_dop:
+            print(f"  {n_dop} stazioni della rete Meteo4 sono copie di stazioni ufficiali: contano una volta sola")
+
     # 4. verifica delle previsioni passate e apprendimento
     print("\n4) Verifica delle previsioni passate")
     stato = IM.carica(D.CARTELLA_STAZIONI)
@@ -1046,9 +1075,19 @@ def esegui(cartella=".", apri=True, adesso=None, ripasso=False):
     z_lim = np.nan_to_num(misto, nan=1500.0)
     sotto = np.clip((z_lim[:, None, :] + 150.0 - AN.QUOTE[None, :, None]) / 300.0, 0, 1).astype(np.float32)   # la fusione agisce sotto il limite
     e1, e5 = (1 - np.exp(-P6)).astype(np.float32), (1 - np.exp(-P6 / 5.0)).astype(np.float32)
-    M = (float(coef[0]) + V_c[None] * (float(coef[1]) * e1 + float(coef[2]) * e5)[:, None, :]
-         + float(coef[3]) * V_c[None] * C[:, None, :] * sotto).astype(np.float32)
+    M_v = (V_c[None] * (float(coef[1]) * e1 + float(coef[2]) * e5)[:, None, :]
+           + float(coef[3]) * V_c[None] * C[:, None, :] * sotto).astype(np.float32)
+    k0 = ore.index(t0)
     inc = an.campo(xy_c, fondo_c, V_c, rel)
+    inc_v = an.campo(xy_c, fondo_c, V_c, rel[:k0 + 1], solo_valle=True)
+    libera_c = TW_b + np.float32(coef[0]) + inc                    # aria libera: modelli + correzione comune e di zona
+    libera_c[:k0 + 1] -= inc_v
+    if nore > k0 + 1:
+        libera_c[k0 + 1:] -= an.campo(xy_c, fondo_c, V_c, rel[k0 + 1:], solo_valle=True)
+    # fino ad adesso: valle prevista + stazioni; ore future: bilancio della valle, che parte dallo stato misurato adesso
+    M = M_v + np.float32(coef[0])
+    futuro_v = IM.bilancio_valle(M_v[k0] + inc_v[k0], libera_c[k0:], M_v[k0:], V_c)
+    inc[k0 + 1:] = libera_c[k0 + 1:] + futuro_v - TW_b[k0 + 1:] - M[k0 + 1:]
     fid = np.array([1.0 if r <= 0 else float(np.interp(r, [(a + b) / 2 for a, b in IM.FASCE], [IM.fiducia(stato, (a + b) // 2) for a, b in IM.FASCE])) for r in rel])
     fid_ = fid[:, None, None].astype(np.float32)
     TW_f = TW_b + fid_ * (M + inc)
@@ -1061,7 +1100,6 @@ def esegui(cartella=".", apri=True, adesso=None, ripasso=False):
         x[manca] = np.nan
     incertezza, sig_t = margine(an, stato, ore, t0, ter, xy_c, np.nan_to_num(L_f, nan=1500.0), TW_f, spread)
     incertezza[manca] = np.nan
-    k0 = ore.index(t0)
     bag = np.nan_to_num(prec_f) >= 0.3
     omo, ritocco = np.maximum(L_b - L_v, 0), L_f - np.where(L_b > L_v, L_v, L_b)
     if bag.any():
