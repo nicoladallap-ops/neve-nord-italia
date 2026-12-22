@@ -1,0 +1,31 @@
+2026-12-22 15:35 UTC
+nov2025: dal 2025-11-22 al 2025-11-25
+  Alto Adige: 98 stazioni, 97 con dati, 97 con temperatura e umidita'
+  icon_d2 (icon_d2): 124 punti, 96 ore, 31 variabili
+  icon_d2: previsione di 24 ore prima salvata
+  arome (meteofrance_arome_france): 124 punti, 96 ore, 31 variabili
+  arome: previsione di 24 ore prima salvata
+    icon_2i: senza dati weather_code, temperature_950hPa, relative_humidity_950hPa, geopotential_height_950hPa, temperature_900hPa, relative_humidity_900hPa, geopotential_height_900hPa, temperature_800hPa, relative_humidity_800hPa, geopotential_height_800hPa
+  icon_2i (italia_meteo_arpae_icon_2i): 124 punti, 96 ore, 21 variabili
+  icon_2i: previsione di 24 ore prima salvata
+    icon_ch1: senza dati temperature_1000hPa, relative_humidity_1000hPa, geopotential_height_1000hPa, temperature_950hPa, relative_humidity_950hPa, geopotential_height_950hPa, temperature_925hPa, relative_humidity_925hPa, geopotential_height_925hPa, temperature_900hPa, relative_humidity_900hPa, geopotential_height_900hPa, temperature_850hPa, relative_humidity_850hPa, geopotential_height_850hPa, temperature_800hPa, relative_humidity_800hPa, geopotential_height_800hPa, temperature_700hPa, relative_humidity_700hPa, geopotential_height_700hPa, wind_speed_850hPa, wind_direction_850hPa, wind_speed_700hPa, wind_direction_700hPa
+  icon_ch1 (meteoswiss_icon_ch1): 124 punti, 96 ore, 6 variabili
+  icon_ch1: previsione di 24 ore prima vuota
+    arome_hd: senza dati snowfall, weather_code
+  arome_hd (meteofrance_arome_france_hd): 71 punti, 96 ore, 4 variabili
+  arome_hd: previsione di 24 ore prima salvata
+feb2026: dal 2026-02-17 al 2026-02-20
+  Alto Adige: 98 stazioni, 97 con dati, 97 con temperatura e umidita'
+  icon_d2 (icon_d2): 124 punti, 96 ore, 31 variabili
+  icon_d2: previsione di 24 ore prima salvata
+  arome (meteofrance_arome_france): 124 punti, 96 ore, 31 variabili
+  arome: previsione di 24 ore prima salvata
+    icon_2i: senza dati weather_code, temperature_950hPa, relative_humidity_950hPa, geopotential_height_950hPa, temperature_900hPa, relative_humidity_900hPa, geopotential_height_900hPa, temperature_800hPa, relative_humidity_800hPa, geopotential_height_800hPa
+  icon_2i (italia_meteo_arpae_icon_2i): 124 punti, 96 ore, 21 variabili
+  icon_2i: previsione di 24 ore prima salvata
+    icon_ch1: senza dati temperature_1000hPa, relative_humidity_1000hPa, geopotential_height_1000hPa, temperature_950hPa, relative_humidity_950hPa, geopotential_height_950hPa, temperature_925hPa, relative_humidity_925hPa, geopotential_height_925hPa, temperature_900hPa, relative_humidity_900hPa, geopotential_height_900hPa, temperature_850hPa, relative_humidity_850hPa, geopotential_height_850hPa, temperature_800hPa, relative_humidity_800hPa, geopotential_height_800hPa, temperature_700hPa, relative_humidity_700hPa, geopotential_height_700hPa, wind_speed_850hPa, wind_direction_850hPa, wind_speed_700hPa, wind_direction_700hPa
+  icon_ch1 (meteoswiss_icon_ch1): 124 punti, 96 ore, 6 variabili
+  icon_ch1: previsione di 24 ore prima vuota
+    arome_hd: senza dati snowfall, weather_code
+  arome_hd (meteofrance_arome_france_hd): 71 punti, 96 ore, 4 variabili
+  arome_hd: previsione di 24 ore prima salvata
