@@ -63,6 +63,22 @@ MODELLI = [
 session = requests.Session()
 session.headers["User-Agent"] = "neve_nord_italia (uso personale)"
 
+_ORA_FINTA = None
+
+
+def imposta_ora(t=None):
+    """Fa credere al programma che adesso sia t (UTC): serve a ripassare i giorni passati. None = ora vera."""
+    global _ORA_FINTA
+    _ORA_FINTA = t
+
+
+def adesso_utc():
+    return _ORA_FINTA or datetime.now(timezone.utc)
+
+
+def in_ripasso():
+    return _ORA_FINTA is not None
+
 
 # ================================================================== Meteotrentino (come in ruc_con_dem_con_dati_meteotrentino)
 def _nome(tag):
@@ -351,8 +367,9 @@ def stazioni_altoadige():
     try:    # l'elenco di tutti i sensori (con l'ultimo valore) dice quali stazioni misurano la temperatura
         sensori = _get_bz("sensors")
         con_lt = {str(s.get("SCODE")) for s in sensori if str(s.get("TYPE", "")).upper() == "LT"}
+        con_hs = {str(s.get("SCODE")) for s in sensori if str(s.get("TYPE", "")).upper() == "HS"}
     except RuntimeError:
-        con_lt = set()
+        con_lt, con_hs = set(), set()
     out = []
     for f in feats:
         p = f.get("properties", f)
@@ -363,7 +380,7 @@ def stazioni_altoadige():
         if not (BBOX[0] - MARGINE <= lon <= BBOX[1] + MARGINE and BBOX[2] - MARGINE <= lat <= BBOX[3] + MARGINE):
             continue
         out.append({"rete": "Alto Adige", "codice": codice, "nome": p.get("NAME_I") or p.get("NAME_D") or codice,
-                    "lat": lat, "lon": lon, "quota": z})
+                    "lat": lat, "lon": lon, "quota": z, "hs": codice in con_hs})
     return out
 
 
@@ -374,7 +391,7 @@ def osservazioni_altoadige(stazioni, t0, t1):
 
     def una(s):
         oss = {}
-        for sens, var in (("LT", "T"), ("LF", "UR"), ("N", "P")):
+        for sens, var in (("LT", "T"), ("LF", "UR"), ("N", "P")) + ((("HS", "HS"),) if s.get("hs") else ()):
             try:
                 serie = _get_bz("timeseries", {"station_code": s["codice"], "sensor_code": sens,
                                                "output_format": "JSON", "date_from": da, "date_to": a})
@@ -400,7 +417,7 @@ def osservazioni_altoadige(stazioni, t0, t1):
 # tutte le stazioni a una certa ora; orario=0 e' l'ultima ora, -1 quella prima, ... fino a -23.
 # Le ore sono "solari" (UTC+1 tutto l'anno). Dati CC BY 4.0.
 ARPAV_API = "https://api.arpa.veneto.it/REST/v1/meteo_meteogrammi"
-ARPAV_VAR = {"T": 18, "UR": 19}
+ARPAV_VAR = {"T": 18, "UR": 19, "P": 23}       # la precipitazione e' cumulata dalla mezzanotte solare
 SOLARE = timezone(timedelta(hours=1))
 
 
@@ -435,7 +452,23 @@ def stazioni_arpav(ore_indietro=23):
                                              "lat": lat, "lon": lon, "quota": z})
                 if v is not None and LIMITI_VAR[var][0] <= v <= LIMITI_VAR[var][1]:
                     oss.setdefault(codice, {}).setdefault(var, {})[t] = min(v, 100.0) if var == "UR" else v
+    for o in oss.values():
+        if "P" in o:
+            o["P"] = pioggia_oraria(o["P"])
     return list(stazioni.values()), oss
+
+
+def pioggia_oraria(cumulata):
+    """Dai millimetri cumulati dalla mezzanotte solare (ARPAV) a quelli caduti in ogni ora."""
+    out = {}
+    for t, v in cumulata.items():
+        ora_solare = t.astimezone(SOLARE).hour
+        prima = cumulata.get(t - timedelta(hours=1))
+        if ora_solare == 1:                                        # prima ora del giorno: la cumulata e' ripartita da zero
+            out[t] = v
+        elif prima is not None and v >= prima - 0.05:
+            out[t] = max(0.0, v - prima)
+    return out
 
 
 # ================================================================== rete Meteo4 (stazioni amatoriali)
@@ -460,7 +493,7 @@ def _meteo4_json():
 
 def stazioni_meteo4():
     dati = _meteo4_json()
-    adesso = datetime.now(timezone.utc)
+    adesso = adesso_utc()
     stazioni, oss = [], {}
     for s in dati.get("rete") or []:
         if not isinstance(s, dict):
@@ -495,11 +528,13 @@ def stazioni_meteo4():
     return stazioni, oss
 
 
-def pulisci_archivio(rete, giorni=3):
+def pulisci_archivio(rete, giorni=8):
     """Toglie i file d'archivio di una rete piu' vecchi di qualche giorno."""
     sigla = {"Meteotrentino": "mt", "Alto Adige": "bz", "ARPAV": "arpav"}.get(rete, rete.lower())
     cartella = os.path.join(CARTELLA_STAZIONI, "osservazioni")
-    limite = (datetime.now(timezone.utc) - timedelta(days=giorni)).strftime("%Y-%m-%d")
+    if in_ripasso():
+        return
+    limite = (adesso_utc() - timedelta(days=giorni)).strftime("%Y-%m-%d")
     if os.path.isdir(cartella):
         for f in os.listdir(cartella):
             if f.startswith(sigla + "_") and f.endswith(".csv") and f[len(sigla) + 1:-4] < limite:
@@ -507,6 +542,9 @@ def pulisci_archivio(rete, giorni=3):
 
 
 # ================================================================== archivio delle osservazioni
+VAR_SALVATE = ["T", "UR", "P", "HS"]
+
+
 def _file_oss(rete, giorno):
     sigla = {"Meteotrentino": "mt", "Alto Adige": "bz", "ARPAV": "arpav"}.get(rete, rete.lower())
     return os.path.join(CARTELLA_STAZIONI, "osservazioni", f"{sigla}_{giorno}.csv")
@@ -522,18 +560,17 @@ def salva_osservazioni(rete, nuove):
         if os.path.exists(nome):
             with open(nome, newline="", encoding="utf-8") as f:
                 for r in csv.DictReader(f, delimiter=";"):
-                    righe[(r["codice"], r["tempo_utc"])] = {k: r.get(k, "") for k in ("T", "UR", "P")}
+                    righe[(r["codice"], r["tempo_utc"])] = {k: r.get(k) or "" for k in VAR_SALVATE}
         for codice, oss in nuove.items():
-            for var in ("T", "UR", "P"):
+            for var in VAR_SALVATE:
                 for t, v in oss.get(var, {}).items():
                     if t.strftime("%Y-%m-%d") == giorno:
-                        righe.setdefault((codice, t.strftime("%Y-%m-%dT%H:%MZ")), {"T": "", "UR": "", "P": ""})[var] = f"{v:g}"
+                        righe.setdefault((codice, t.strftime("%Y-%m-%dT%H:%MZ")), dict.fromkeys(VAR_SALVATE, ""))[var] = f"{v:g}"
         with open(nome + ".part", "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f, delimiter=";")
-            w.writerow(["codice", "tempo_utc", "T", "UR", "P"])
+            w.writerow(["codice", "tempo_utc"] + VAR_SALVATE)
             for (codice, t) in sorted(righe):
-                v = righe[(codice, t)]
-                w.writerow([codice, t, v["T"], v["UR"], v["P"]])
+                w.writerow([codice, t] + [righe[(codice, t)][k] for k in VAR_SALVATE])
         os.replace(nome + ".part", nome)
 
 
@@ -545,7 +582,7 @@ def carica_archivio(rete, t0, t1):
             with open(nome, newline="", encoding="utf-8") as f:
                 for r in csv.DictReader(f, delimiter=";"):
                     t = _tempo_utc(r["tempo_utc"])
-                    for var in ("T", "UR", "P"):
+                    for var in VAR_SALVATE:
                         v = _numero(r.get(var))
                         if t is not None and v is not None:
                             dati.setdefault(r["codice"], {}).setdefault(var, {})[t] = v
@@ -574,31 +611,40 @@ def _anagrafica_salvata(rete):
 
 
 UR_MAX_BULBO = 97.0       # % di umidita' massima usata per il bulbo umido delle stazioni
+# minuti entro cui una lettura vale per un'ora: le reti ufficiali danno un dato ogni 10-60 minuti; Meteo4 una sola
+# lettura per esecuzione, che va tenuta anche se GitHub parte in ritardo (l'ora vera della lettura resta in DT)
+FINESTRA_MIN = {"Meteo4": 60}
 
 
 def tutte_le_stazioni(ore, base_mt=MT_BASE):
-    """Stazioni delle tre reti e osservazioni orarie (T, UR, bulbo umido, pioggia) alle ore indicate.
-    Restituisce (elenco stazioni, dizionario di array [ora, stazione])."""
+    """Stazioni delle quattro reti e osservazioni orarie alle ore indicate. Restituisce (elenco delle stazioni,
+    matrici [ora, stazione], matrici dell'ultima lettura disponibile [1, stazione], serie complete)."""
     t0, t1 = ore[0], ore[-1]
-    adesso = datetime.now(timezone.utc)
+    adesso, vero = adesso_utc(), datetime.now(timezone.utc)
+    recente = lambda ore_: t1 > vero - timedelta(hours=ore_)      # i servizi danno solo le ultime ore vere
     stazioni, osservate = [], {}
+
+    def unisci(rete, elenco, nuove):
+        salva_osservazioni(rete, nuove)
+        oss = carica_archivio(rete, t0, t1)
+        for c, o in nuove.items():
+            for var, serie in o.items():
+                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
+        stazioni.extend(elenco)
+        osservate.update({(rete, c): o for c, o in oss.items()})
+
     # Meteotrentino
     try:
         mt = anagrafica_stazioni(base_mt, t0)
         for s in mt:
             s["rete"] = "Meteotrentino"
-        print(f"  Meteotrentino: {len(mt)} stazioni")
-        nuove = osservazioni_recenti(base_mt, mt) if t1 > adesso - timedelta(hours=47) else {}
-        salva_osservazioni("Meteotrentino", nuove)
-        oss = carica_archivio("Meteotrentino", t0, t1)
-        for c, o in nuove.items():
-            for var, serie in o.items():
-                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
-        stazioni += mt
-        osservate.update({("Meteotrentino", c): o for c, o in oss.items()})
+        nuove = osservazioni_recenti(base_mt, mt) if recente(47) else {}
+        print(f"  Meteotrentino: {len(mt)} stazioni, {sum(1 for o in nuove.values() if o.get('UR'))} con l'umidità, "
+              f"{sum(1 for o in nuove.values() if o.get('HS'))} con l'altezza neve")
+        unisci("Meteotrentino", mt, nuove)
     except Exception as err:
         print(f"  Meteotrentino non disponibile ({err})")
-    # Alto Adige
+    # Alto Adige (il servizio conserva anche i mesi passati)
     try:
         try:
             bz = stazioni_altoadige()
@@ -607,67 +653,89 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
             bz = _anagrafica_salvata("Alto Adige")
             if not bz:
                 raise
-        print(f"  Alto Adige: {len(bz)} stazioni")
-        nuove = osservazioni_altoadige(bz, t0, min(t1, adesso)) if t1 > adesso - timedelta(days=30) else {}
-        salva_osservazioni("Alto Adige", nuove)
-        oss = carica_archivio("Alto Adige", t0, t1)
-        for c, o in nuove.items():
-            for var, serie in o.items():
-                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
-        stazioni += bz
-        osservate.update({("Alto Adige", c): o for c, o in oss.items()})
+        nuove = {} if in_ripasso() else osservazioni_altoadige(bz, t0, min(t1 + timedelta(hours=1), adesso))
+        print(f"  Alto Adige: {len(bz)} stazioni, {sum(1 for s in bz if s.get('hs'))} con l'altezza neve")
+        unisci("Alto Adige", bz, nuove)
     except Exception as err:
         print(f"  Alto Adige non disponibile ({err})")
     # ARPAV
     try:
-        av, nuove = stazioni_arpav() if t1 > adesso - timedelta(hours=23) else ([], {})
-        salva_osservazioni("ARPAV", nuove)
-        oss = carica_archivio("ARPAV", t0, t1)
-        for c, o in nuove.items():
-            for var, serie in o.items():
-                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
-        if not av:      # finestra nel passato: l'anagrafica viene dall'ultima copia salvata
-            av = _anagrafica_salvata("ARPAV")
-        else:
+        av, nuove = stazioni_arpav() if recente(23) else ([], {})
+        if av:
             _salva_anagrafica("ARPAV", av)
-        print(f"  ARPAV: {len(av)} stazioni")
-        stazioni += av
-        osservate.update({("ARPAV", c): o for c, o in oss.items()})
+        else:                                                      # finestra nel passato: ultima copia salvata
+            av = _anagrafica_salvata("ARPAV")
+        print(f"  ARPAV: {len(av)} stazioni, {sum(1 for o in nuove.values() if o.get('P'))} pluviometri")
+        unisci("ARPAV", av, nuove)
     except Exception as err:
         print(f"  ARPAV non disponibile ({err})")
     # rete Meteo4 (solo la lettura del momento: lo storico si costruisce esecuzione dopo esecuzione)
     try:
-        m4, nuove = stazioni_meteo4() if t1 > adesso - timedelta(hours=1) else ([], {})
+        m4, nuove = [], {}
+        if recente(1.5) and not in_ripasso():
+            try:
+                m4, nuove = stazioni_meteo4()
+            except RuntimeError as err:
+                print(f"  {err}")
         if m4:
             _salva_anagrafica("Meteo4", m4)
         else:
             m4 = _anagrafica_salvata("Meteo4")
-        salva_osservazioni("Meteo4", nuove)
         pulisci_archivio("Meteo4")
-        oss = carica_archivio("Meteo4", t0, t1)
-        for c, o in nuove.items():
-            for var, serie in o.items():
-                oss.setdefault(c, {}).setdefault(var, {}).update(serie)
         print(f"  Meteo4: {len(m4)} stazioni, {len(nuove)} con una lettura recente")
-        stazioni += m4
-        osservate.update({("Meteo4", c): o for c, o in oss.items()})
+        unisci("Meteo4", m4, nuove)
     except Exception as err:
         print(f"  Meteo4 non disponibile ({type(err).__name__})")
-    # griglia ora x stazione
+    if in_ripasso():                                               # niente letture dal futuro
+        for o in osservate.values():
+            for var in o:
+                o[var] = {t: v for t, v in o[var].items() if t <= adesso}
+    A = matrice_osservazioni(stazioni, osservate, ore)
+    ultima = matrice_osservazioni(stazioni, osservate, [adesso.replace(second=0, microsecond=0)], 25)
+    return stazioni, A, ultima, osservate
+
+
+def _lettura(serie, t, finestra_min):
+    """(valore, scarto in ore) della lettura piu' vicina all'istante t."""
+    migliore, dmin = (None, 0.0), finestra_min * 60 + 1
+    for ti, v in (serie or {}).items():
+        d = (ti - t).total_seconds()
+        if abs(d) < dmin:
+            migliore, dmin = (v, d / 3600), abs(d)
+    return migliore
+
+
+def matrice_osservazioni(stazioni, osservate, ore, finestra=10):
+    """Osservazioni [ora, stazione]: T, UR, P (mm nell'ora), HS (cm), TW (bulbo umido) e DT (ore tra la lettura e l'ora)."""
     no, ns = len(ore), len(stazioni)
-    A = {k: np.full((no, ns), np.nan) for k in ("T", "UR", "P", "TW")}
+    A = {k: np.full((no, ns), np.nan) for k in ("T", "UR", "P", "HS", "TW")}
+    A["DT"] = np.zeros((no, ns))
+    adesso = adesso_utc()
     for j, s in enumerate(stazioni):
         o = osservate.get((s["rete"], s["codice"]), {})
+        if not o:
+            continue
+        fin = max(finestra, FINESTRA_MIN.get(s["rete"], 0))
         for h, t in enumerate(ore):
             if t > adesso:
                 break
-            for var in ("T", "UR"):
-                v = valore_ora(o.get(var), t, 25 if s["rete"] == "Meteo4" else 10)
-                if v is not None:
-                    A[var][h, j] = v
-            v = somma_ora(o.get("P"), t)
+            v, d = _lettura(o.get("T"), t, fin)
+            if v is not None:
+                A["T"][h, j], A["DT"][h, j] = v, d
+                u, du = _lettura(o.get("UR"), t, fin)
+                if u is not None and abs(du - d) < 0.35:
+                    A["UR"][h, j] = u
+            hs, _ = _lettura(o.get("HS"), t, 30)
+            if hs is not None:
+                A["HS"][h, j] = hs
+            v = _lettura(o.get("P"), t, 5)[0] if s["rete"] == "ARPAV" else somma_ora(o.get("P"), t)
             if v is not None:
                 A["P"][h, j] = v
+    return bulbo_stazioni(stazioni, A)
+
+
+def bulbo_stazioni(stazioni, A):
+    """Bulbo umido delle stazioni. Dove manca l'igrometro si stima dalle vicine (A["TW_stimato"])."""
     z = np.array([s["quota"] for s in stazioni], dtype=float)
     ok = ~np.isnan(A["T"]) & ~np.isnan(A["UR"])
     if ok.any():
@@ -687,16 +755,12 @@ def tutte_le_stazioni(ore, base_mt=MT_BASE):
         np.fill_diagonal(vicino, False)
         dep = A["T"] - A["TW"]                                      # [ora, stazione]
         for h in range(A["T"].shape[0]):
-            manca = np.isfinite(A["T"][h]) & ~np.isfinite(A["TW"][h])
-            if not manca.any():
-                continue
-            dh = dep[h]
-            for j in np.where(manca)[0]:
-                v = dh[vicino[j] & np.isfinite(dh)]
+            for j in np.where(np.isfinite(A["T"][h]) & ~np.isfinite(A["TW"][h]))[0]:
+                v = dep[h][vicino[j] & np.isfinite(dep[h])]
                 if v.size >= 2:
                     A["TW"][h, j] = A["T"][h, j] - float(np.median(v))
                     A["TW_stimato"][h, j] = True
-    return stazioni, A
+    return A
 
 
 # ================================================================== terreno reale (Copernicus DEM)
@@ -928,6 +992,26 @@ def griglia_om(m, meta, fs):
     return d, fin
 
 
+# ogni quante ore parte una corsa, dopo quante e' disponibile, fin dove arriva (per ripassare i giorni passati)
+CORSE_OM = {"meteoswiss_icon_ch1": (3, 3, 33), "italia_meteo_arpae_icon_2i": (12, 8, 72),
+            "meteofrance_arome_france0025": (3, 6, 51), "geosphere_claef_austria": (3, 6, 60)}
+
+
+def corsa_passata(m, meta, adesso):
+    """L'ultima corsa che era disponibile all'ora indicata (Open-Meteo conserva i file circa 7 giorni)."""
+    ogni, attesa, fine = CORSE_OM[m["om"]]
+    c = (adesso - timedelta(hours=attesa)).replace(minute=0, second=0, microsecond=0)
+    c -= timedelta(hours=c.hour % ogni)
+    for _ in range(4):
+        salvate = os.path.isdir(os.path.join(CARTELLA_CACHE, m["om"], f"{c:%Y%m%dT%H}"))
+        prova = c + timedelta(hours=6)
+        if salvate or esiste(f"{S3}/data_spatial/{m['om']}/{c:%Y/%m/%d/%H%M}Z/{prova:%Y-%m-%dT%H%M}.om"):
+            return dict(meta, reference_time=c.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        valid_times=[(c + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%MZ") for h in range(fine + 1)])
+        c -= timedelta(hours=ogni)
+    raise RuntimeError("corsa passata non piu' disponibile")
+
+
 def scarica_om(m, ore):
     """Un modello di Open-Meteo alle ore della finestra, dall'ultima corsa disponibile.
     Ogni ora letta resta in cache/<modello>/<corsa>/."""
@@ -935,6 +1019,8 @@ def scarica_om(m, ore):
     try:
         meta = session.get(f"{S3}/data_spatial/{m['om']}/latest.json", timeout=30).json()
         g, fin = griglia_om(m, meta, fs)
+        if in_ripasso():
+            meta = corsa_passata(m, meta, adesso_utc())
         rif = datetime.fromisoformat(meta["reference_time"].replace("Z", "+00:00"))
         valide = {datetime.fromisoformat(v.replace("Z", "+00:00")) for v in meta["valid_times"]}
         variabili = [v for v in m["variabili"] if v in set(meta["variables"])]
@@ -1103,6 +1189,76 @@ def _campi_dwd(grezzi, inizio, passi, ore):
     return campi
 
 
+# il RUC da' temperatura, umidita' specifica e geopotenziale a molte quote: il suo profilo e' il migliore che c'e'.
+# File da circa 0,75 MB l'uno: bastano 5 livelli ogni 3 ore, con le ore in mezzo interpolate
+RUC_LIVELLI, RUC_PASSI = [950, 900, 850, 800, 700], [0, 3, 6, 9, 12, 15, 18]
+
+
+def url_livello(base, model, param, corsa, ora, hpa):
+    return f"{base}/{model}/p/{param}/lvt1/100/lv1/{hpa * 100}/r/{corsa}%3A00/s/PT{ora:03d}H00M.grib2"
+
+
+def profilo_ruc(mod, ore, base=DWD_BASE):
+    """Aggiunge al RUC temperatura, umidita' relativa e quota dei livelli di pressione (nomi di Open-Meteo)."""
+    g = griglia_icon(base)
+    idx, n = g["idx"], int(g["n"])
+    modello, corsa = mod["modello"]["dwd"], mod["_corsa"]
+    inizio = _inizio(corsa)
+    passi = [p for p in RUC_PASSI if any(inizio + timedelta(hours=p + d) in ore for d in (-2, -1, 0, 1, 2))]
+    cartella = os.path.join(CARTELLA_CACHE, modello, corsa.replace("-", ""))
+    os.makedirs(cartella, exist_ok=True)
+
+    def una(lavoro):
+        par, liv, passo = lavoro
+        f = os.path.join(cartella, f"{par}_{liv}_{passo:03d}.npy")
+        if os.path.exists(f):
+            return lavoro, np.load(f)
+        try:
+            v = leggi_grib(url_livello(base, modello, par, corsa, passo, liv))
+            v = v[idx].astype(np.float32) if v.size == n else None
+        except Exception:
+            v = None
+        if v is not None:
+            np.save(f, v)
+        return lavoro, v
+    grezzi = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for lavoro, v in ex.map(una, [(p, l, s) for p in ("T", "QV", "FI") for l in RUC_LIVELLI for s in passi]):
+            grezzi[lavoro] = v
+    completi = [s for s in passi if all(grezzi[(p, l, s)] is not None for p in ("T", "QV", "FI") for l in RUC_LIVELLI)]
+    if len(completi) < 2:
+        return 0
+    # il geopotenziale e' in m2/s2: si divide per g; controllo sulla quota di 850 hPa (1000-1900 m)
+    z850 = float(np.nanmedian(grezzi[("FI", 850, completi[0])]))
+    per_g = next((k for k in (1 / 9.80665, 1.0) if 900 < z850 * k < 1900), None)
+    if per_g is None:
+        return 0
+
+    def campi(s):
+        out = {}
+        for l in RUC_LIVELLI:
+            t = grezzi[("T", l, s)] - 273.15
+            qv = np.clip(grezzi[("QV", l, s)], 1e-6, None)
+            e = qv * l / (0.622 + 0.378 * qv)                       # hPa
+            es = 6.112 * np.exp(17.67 * t / (t + 243.5))
+            out[f"temperature_{l}hPa"] = t
+            out[f"relative_humidity_{l}hPa"] = np.clip(100 * e / es, 1, 100)
+            out[f"geopotential_height_{l}hPa"] = grezzi[("FI", l, s)] * per_g
+        return out
+    per_passo = {s: campi(s) for s in completi}
+    aggiunte = 0
+    for t in list(mod["ore"]):
+        p = (t - inizio).total_seconds() / 3600
+        if p < completi[0] or p > completi[-1]:
+            continue
+        b = next(s for s in completi if s >= p)
+        a = max(s for s in completi if s <= p)
+        f = 0.0 if a == b else (p - a) / (b - a)
+        mod["ore"][t].update({k: ((1 - f) * per_passo[a][k] + f * per_passo[b][k]).astype(np.float32) for k in per_passo[a]})
+        aggiunte += 1
+    return aggiunte
+
+
 def _inizio(corsa):
     return datetime.strptime(corsa, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
 
@@ -1221,6 +1377,8 @@ def storia_ruc(mod, ore, t0, base=DWD_BASE):
 
 def pulisci_cache(giorni=3):
     """Toglie dalla cache le corse piu' vecchie di qualche giorno."""
+    if in_ripasso():
+        return
     limite = time.time() - giorni * 86400
     for radice, cartelle, file in os.walk(CARTELLA_CACHE):
         for f in file:

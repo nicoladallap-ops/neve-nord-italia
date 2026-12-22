@@ -1,74 +1,52 @@
 """
-neve_nord_italia.py - limite neve per Veneto e Trentino-Alto Adige da sei modelli ad alta risoluzione,
-pesati e corretti con le stazioni di "libera atmosfera", con il limite misurato dalle stazioni mentre
-precipita, la stima dell'omotermia nelle valli e la fascia mista tra pioggia e neve.
+neve_nord_italia.py - limite neve per Veneto e Trentino-Alto Adige (versione 2)
 
-Cosa fa, in ordine:
-  1. scarica i modelli (ICON-D2-RUC e ICON-D2 dal DWD; ICON-CH1, ICON-2I, AROME 2,5 km e C-LAEF dai
-     file a griglia di Open-Meteo) e calcola per ognuno il limite della neve (quota dove il
-     bulbo umido vale +1,3 °C);
-  2. scarica le osservazioni di Meteotrentino, Alto Adige, ARPAV e della rete Meteo4 e sceglie le
-     stazioni di libera atmosfera (le piu' calde delle vicine a parita' di quota, fuori dalle conche);
-  3. confronta ogni modello con queste stazioni nelle ultime ore (previsioni fatte con lo stesso anticipo);
-  4. misura il limite neve con le stazioni mentre precipita (retta bulbo umido - quota delle stazioni
-     vicine) e verifica i modelli anche sul limite; mescola i modelli dando piu' peso, zona per zona, a
-     chi sbaglia meno nelle ultime ore e negli ultimi giorni (il RUC ha un vantaggio nelle prime ore);
-     sposta la miscela verso il limite misurato e stima l'affidabilita' (± metri) e la fascia mista;
-  5. stima quanto l'omotermia da fusione abbassa ancora il limite nelle valli strette quando
-     precipita forte (effetto che i modelli sottostimano);
-  6. aggiunge gli effetti del vento sulla neve e i segnali di lame calde e gelicidio;
-  7. scrive la mappa interattiva in uscite/ e i dati per un'eventuale integrazione in Meteo4.
-
-Si usa dal notebook neve_nord_italia.ipynb.
+Cosa fa a ogni esecuzione:
+  1. scarica i modelli (ICON-D2-RUC con il profilo verticale e ICON-D2 dal DWD; ICON-CH1, ICON-2I, AROME 2,5 km e
+     C-LAEF dai file di Open-Meteo) e per ognuno la quota neve;
+  2. scarica le stazioni di Meteotrentino, Alto Adige, ARPAV e Meteo4: temperatura, umidita', pioggia, altezza neve;
+  3. controlla le previsioni fatte nelle esecuzioni precedenti contro quello che e' successo, e impara (nni_impara);
+  4. mescola i modelli con pesi e distorsioni imparate, per anticipo;
+  5. prevede quanto le valli sono piu' fredde dell'aria libera (omotermia da fusione, cuscino) con i coefficienti
+     imparati, e corregge il profilo del bulbo umido con tutte le stazioni insieme (nni_analisi);
+  6. dal profilo corretto ricava limite, fascia mista, margine di errore, lame calde e gelicidio;
+  7. aggiunge gli effetti del vento sulla neve fresca, se hanno dimostrato di aiutare;
+  8. archivia la previsione, che sara' verificata dalle esecuzioni successive, e scrive la mappa in uscite/.
 """
 import base64
 import csv
 import json
 import os
 import time
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import nni_analisi as AN
 import nni_dati as D
+import nni_impara as IM
 import nni_profili as PR
 import nni_vento as V
 
-# ------------------------------------------------------------------ impostazioni
-ORE_INDIETRO = 6          # ore passate confrontate con le stazioni (e mostrate sulla mappa)
-ORE_AVANTI = 36           # ore di previsione
-ORE_OSSERVAZIONI = 24     # ore di osservazioni usate per riconoscere le stazioni di libera atmosfera
-TAU_PESI = 12.0           # ore: dopo circa 12 ore i pesi dei modelli tornano quasi uguali
-PESO_MAX = 0.5            # nessun modello puo' pesare piu' della meta'
+warnings.filterwarnings("ignore", "All-NaN|Mean of empty", RuntimeWarning)       # ore o celle senza dati: previste
 
-TW_NEVE = 1.3             # bulbo umido (°C) che separa neve e pioggia
-TW_SOLO_NEVE = 0.5        # sotto: solo neve (bordo alto della fascia mista)
-TW_PIOGGIA = 2.0          # sopra: solo pioggia (bordo basso della fascia mista)
+# ------------------------------------------------------------------ impostazioni
+ORE_INDIETRO = 6          # ore passate mostrate sulla mappa e usate per correggere il profilo
+ORE_AVANTI = 36           # ore di previsione
+ORE_OSSERVAZIONI = 24     # ore di osservazioni scaricate
+
+TW_NEVE = 1.3             # bulbo umido (°C) che separa neve e pioggia nei modelli (definizione del DWD)
 FASCIA_MIN, FASCIA_MAX = 40.0, 800.0      # m: spessore di ciascuna meta' della fascia
 GAMMA_TW = 0.0055         # gradiente del bulbo umido in aria satura (°C/m)
-RAGGIO_PESI_KM = 30.0     # raggio entro cui una stazione influenza i pesi
+RAGGIO_PESI_KM = 30.0     # raggio della verifica locale della temperatura
 MODELLO_RUC = "icon_d2_ruc"
-VANTAGGIO_RUC = 0.5       # nelle prime ore il RUC (che riparte ogni ora dalle osservazioni) pesa fino al 50% in piu'
 ORE_USCITA = 6            # ore in cui un modello che finisce prima della finestra esce gradualmente dalla miscela
-MIN_CONFRONTI_LIMITE = 3000  # confronti sul limite (celle-ora pesate, ultimi giorni; almeno 2 esecuzioni) per usarlo nei pesi
-FORZA_CORREZIONE = 0.5    # quanta parte dell'errore a 2 m (stazioni di libera atmosfera) passa al limite
-CORREZIONE_MAX = 150.0    # correzione massima del limite con le stazioni (m)
-TAU_CORREZIONE = 6.0      # ore: la correzione con le stazioni si spegne in circa 6 ore
 AFFIDABILITA = (120.0, 250.0)     # ± m: fino a 120 alta, fino a 250 media, oltre bassa
-OMO_MOLTIPLICATORE = (0.5, 1.5)   # quanto le stazioni di fondovalle possono cambiare l'omotermia calcolata
-SIGMA_OSS_KM = 15.0       # raggio delle zone in cui le stazioni misurano il limite
-Q_OSS_MAX = 0.8           # quanto, al massimo, il limite misurato sposta la mappa nelle ore passate
-TAU_MEMORIA = 36.0        # ore: memoria della verifica dei modelli (le esecuzioni di 2-3 giorni fa contano ancora)
-RITOCCO_SIGMA_KM = 6.0    # raggio del ritocco finale attorno a ogni stazione
-RITOCCO_MAX = 400.0       # m: spostamento massimo del ritocco finale
-RITOCCO_DIST_MAX = 500.0  # m: estrapolazione massima del limite dalla quota della stazione
-RITOCCO_VICINANZA = 600.0 # m: si usano le stazioni la cui quota e' entro 600 m dal limite della mappa
-RITOCCO_SCALA = 250.0     # m: peso exp(-|quota stazione - limite| / 250 m)
-GAMMA_MIN = 0.003         # °C/m: gradiente minimo del bulbo umido (colonna quasi isoterma)
-OMO_MAX = 700.0           # m: abbassamento massimo per omotermia (oltre, meglio fidarsi delle stazioni)
 MARGINE_SUOLO = 40.0      # m: limite entro 40 m dal terreno del modello = "la neve arriva al suolo del modello"
-COEFF_OMOTERMIA = 0.6     # quota dell'effetto volume non gia' compresa nei modelli (da tarare sugli eventi)
-TAU_OMOTERMIA = 3.0       # ore: rinnovo dell'aria della valle
+TAU_FUSIONE = 6.0         # ore: rinnovo dell'aria della valle nel calcolo della fusione
+FUSIONE_MAX = 4.0         # °C
+ORE_LETTURE = [0, 1, 2, 4, 6]     # ore passate da cui si prendono le letture per correggere il profilo
 CARTELLA_USCITE = "uscite"
 # neve fresca: fascia di transizione attorno al limite (m), rapporto neve/acqua in cm per mm (da neve
 # bagnata 7:1 al limite fino a 13:1 mille metri sopra), perdita per fusione al suolo vicino al limite
@@ -80,6 +58,7 @@ LOCALITA = [   # nome, lat, lon, quota
     ("Belluno", 46.141, 12.217, 390), ("Agordo", 46.282, 12.034, 611), ("Cortina d'Ampezzo", 46.538, 12.137, 1224),
     ("Rovereto", 45.890, 11.040, 204), ("Trento", 46.067, 11.121, 194), ("Borgo Valsugana", 46.052, 11.456, 386),
     ("Cles", 46.364, 11.034, 658), ("Cavalese", 46.291, 11.459, 1000), ("Tione di Trento", 46.035, 10.727, 565),
+    ("Canazei", 46.477, 11.771, 1465), ("Rumo", 46.443, 11.018, 1100), ("Fondo", 46.439, 11.137, 990),
     ("Bolzano", 46.498, 11.354, 262), ("Merano", 46.669, 11.159, 325), ("Bressanone", 46.715, 11.657, 559),
     ("Brunico", 46.796, 11.938, 835), ("Vipiteno", 46.894, 11.430, 948), ("Silandro", 46.628, 10.770, 720),
 ]
@@ -332,31 +311,7 @@ def fattore_valle(ter, limite):
     return np.clip(F, 1.0, 4.0), H
 
 
-def omotermia(ter, limiti, prec, coeff=None, dt_ore=1.0):
-    """Abbassamento ulteriore del limite (m) per l'effetto volume nelle valli, ora per ora.
-    Raffreddamento da fusione: L_f * P / (rho * cp * H); nelle valli e' F volte piu' forte, perche'
-    la neve di tutta l'area fonde in un volume d'aria minore. Si aggiunge la parte (F - 1) che i
-    modelli non vedono, con un rinnovo dell'aria di qualche ora. coeff: numero oppure campo
-    [ora, y, x] (taratura con le stazioni di fondovalle)."""
-    if ter is None:
-        return np.zeros_like(limiti)
-    if coeff is None:
-        coeff = COEFF_OMOTERMIA
-    k = 334000.0 / (1.2 * 1005.0)            # K*m per mm di precipitazione fusa
-    out = np.zeros_like(limiti)
-    deficit = np.zeros(limiti.shape[1:])
-    for h in range(limiti.shape[0]):
-        L = np.nan_to_num(limiti[h], nan=-999)
-        F, H = fattore_valle(ter, L)
-        P = np.nan_to_num(prec[h])
-        c = coeff[h] if np.ndim(coeff) == 3 else coeff
-        attivo = (H > 50) & (P > 0.1)
-        raffr = np.where(attivo, c * (F - 1) * k * P / np.maximum(H, 200.0), 0.0)
-        deficit = deficit * np.exp(-dt_ore / TAU_OMOTERMIA) + raffr * dt_ore
-        out[h] = np.where(np.isnan(limiti[h]), np.nan, np.minimum(np.minimum(np.maximum(H, 0), deficit / GAMMA_TW), OMO_MAX))
-    return out
-
-
+# ------------------------------------------------------------------ campi, stazioni, modelli
 def campiona(campo, lat, lon):
     """Valori di un campo [ora, y, x] della griglia comune nei punti (lat, lon): [ora, punto]."""
     g = D.GRIGLIA
@@ -367,61 +322,6 @@ def campiona(campo, lat, lon):
     c = campo
     return (c[:, y0, x0] * (1 - fx) * (1 - fy) + c[:, y0, x0 + 1] * fx * (1 - fy) +
             c[:, y0 + 1, x0] * (1 - fx) * fy + c[:, y0 + 1, x0 + 1] * fx * fy)
-
-
-def taratura_omotermia(ter, ore, t0, misto, prec, stazioni, libera, tpi, A, ore_oss, xy_c, tipico=None):
-    """Le stazioni di fondovalle, mentre precipita, misurano l'omotermia. Per ognuna si confronta il bulbo
-    umido con quello dell'aria libera alla stessa quota, ricavato nella stessa ora dalle stazioni di libera
-    atmosfera vicine, e si toglie quanto quella stazione e' di solito piu' fredda delle vicine (conche,
-    laghi d'aria fredda che c'erano gia' prima). Il raffreddamento che resta si confronta con quello
-    calcolato e se ne ricava zona per zona un moltiplicatore del coefficiente (1 = come previsto)."""
-    nore = len(ore)
-    shape = (nore,) + misto.shape[1:]
-    base = np.full(shape, COEFF_OMOTERMIA, np.float32)
-    info = {"confronti": 0, "stazioni": [], "moltiplicatore": None}
-    if ter is None or not len(stazioni):
-        return base, info
-    omo0 = omotermia(ter, misto, prec)
-    lat = np.array([s["lat"] for s in stazioni]); lon = np.array([s["lon"] for s in stazioni])
-    z = np.array([s["quota"] for s in stazioni], float)
-    fondo = (~libera) & (tpi < 0)
-    Ls, Ps, Os = campiona(misto, lat, lon), campiona(prec, lat, lon), campiona(omo0, lat, lon)
-    sxy, sxx = np.zeros(len(stazioni)), np.zeros(len(stazioni))
-    xy_all = km(lat, lon)
-    lib = libera & np.isfinite(z)
-    W_lib = _nucleo(xy_all, xy_all[lib], SIGMA_OSS_KM) if lib.sum() >= 6 else None
-    tip = np.clip(np.nan_to_num(tipico if tipico is not None else np.zeros(len(stazioni))), -3, 3)
-    for h, t in enumerate(ore):
-        if t > t0 or t not in ore_oss or W_lib is None:
-            continue
-        k = ore_oss.index(t)
-        tw = np.where(np.isfinite(A["TW"][k]), A["TW"][k], A["T"][k] - 0.3)   # in precipitazione l'aria e' quasi satura
-        a_, b_, zm_, sdz_, sdr_, neff_ = retta_locale(W_lib, z[lib].astype(np.float32), tw[lib])
-        with np.errstate(all="ignore"):
-            libera_qui = a_ + b_ * z                                   # bulbo umido dell'aria libera alla quota della stazione
-        retta_ok = (neff_ >= 4) & (sdz_ >= 100) & (b_ <= -0.001) & (b_ >= -0.010) & (sdr_ <= 1.6)
-        ok = (fondo & retta_ok & np.isfinite(tw) & np.isfinite(libera_qui) & np.isfinite(Ls[h]) & (Ps[h] >= 1.0)
-              & (z < Ls[h]) & (np.abs(z - zm_) <= 2 * sdz_ + 300))
-        e_oss = tw - libera_qui - tip                              # negativo: piu' fredda dell'aria libera del solito
-        e_prev = -GAMMA_TW * np.minimum(np.nan_to_num(Os[h]), np.maximum(Ls[h] - z, 0))
-        sxy += np.where(ok, e_oss * e_prev, 0)
-        sxx += np.where(ok, e_prev ** 2, 0)
-        info["confronti"] += int(ok.sum())
-    usate = sxx > 0.01
-    info["stazioni"] = [j for j in np.where(usate | (fondo & (sxx > 0)))[0]]
-    if not usate.any():
-        return base, info
-    xy_s = km(lat[usate], lon[usate])
-    d2 = ((xy_c[:, None, :] - xy_s[None, :, :]) ** 2).sum(-1)
-    K = np.exp(-d2 / RAGGIO_PESI_KM ** 2)
-    prior = 2.0                                                     # come 2 ore con 1 °C di effetto previsto e confermato
-    m = (K @ sxy[usate] + prior) / (K @ sxx[usate] + prior)
-    m = np.clip(m, *OMO_MOLTIPLICATORE).reshape(misto.shape[1:])
-    info["moltiplicatore"] = float(np.clip(sxy[usate].sum() / sxx[usate].sum(), *OMO_MOLTIPLICATORE))
-    for h, t in enumerate(ore):
-        a = 1.0 if t <= t0 else np.exp(-(t - t0).total_seconds() / 3600 / TAU_PESI)
-        base[h] = COEFF_OMOTERMIA * (1 + (m - 1) * a)
-    return base, info
 
 
 def controllo_qualita(stazioni, A, scarto_max=5.0):
@@ -452,7 +352,6 @@ def controllo_qualita(stazioni, A, scarto_max=5.0):
     return A, tolti
 
 
-# ------------------------------------------------------------------ stazioni di libera atmosfera
 def stazioni_libere(stazioni, T, tpi, file_memoria):
     """Residuo di ogni stazione rispetto alle vicine (entro 25 km, dislivello entro 250 m, riportate
     alla stessa quota): le piu' calde sono quelle meno toccate da inversioni e laghi d'aria fredda.
@@ -504,159 +403,12 @@ def stazioni_libere(stazioni, T, tpi, file_memoria):
     return libera, media
 
 
-# ------------------------------------------------------------------ limite misurato dalle stazioni
 def _nucleo(xy_t, xy_s, sigma):
     """Pesi gaussiani [punto, stazione], nulli oltre 3 sigma."""
     d2 = ((xy_t[:, None, :].astype(np.float32) - xy_s[None, :, :].astype(np.float32)) ** 2).sum(-1)
     return np.where(d2 < (3 * sigma) ** 2, np.exp(-d2 / (2 * sigma ** 2)), 0.0).astype(np.float32)
 
 
-def retta_locale(W, z, valori):
-    """Retta valori = a + b*z attorno a ogni punto, con i pesi W [punto, stazione]. Restituisce a, b, quota
-    media, dispersione delle quote, residuo tipico e numero equivalente di stazioni."""
-    m = np.isfinite(valori).astype(np.float32)
-    v = np.nan_to_num(valori).astype(np.float32)
-    S0, S1, S2 = W @ m, W @ (m * z), W @ (m * z * z)
-    T0, T1, U = W @ v, W @ (v * z), W @ (v * v)
-    Q = (W * W) @ m
-    with np.errstate(all="ignore"):
-        zm = S1 / S0
-        det = S0 * S2 - S1 * S1
-        b = (S0 * T1 - S1 * T0) / det
-        a = (T0 - b * S1) / S0
-        res = (U - 2 * a * T0 - 2 * b * T1 + a * a * S0 + 2 * a * b * S1 + b * b * S2) / S0
-        sdz = np.sqrt(np.maximum(S2 / S0 - zm * zm, 0))
-        neff = S0 * S0 / Q
-    return a, b, zm, sdz, np.sqrt(np.maximum(res, 0)), np.nan_to_num(neff)
-
-
-def limite_dalle_stazioni(xy_c, xy_s, z_s, TW, usa, bagnato):
-    """Limite neve misurato dalle stazioni di libera atmosfera mentre precipita: in ogni zona (nucleo di
-    ~15 km) la retta bulbo umido - quota delle stazioni vicine, come un radiosondaggio fatto con le
-    stazioni, e la quota in cui vale +1,3 °C. Valido solo con abbastanza stazioni a quote diverse, una
-    diminuzione con la quota plausibile e il limite non troppo fuori dalle quote delle stazioni.
-    Restituisce limite [ora, cella], qualita' 0-0,8 e gradiente del bulbo umido (°C/m)."""
-    nh, nc = TW.shape[0], xy_c.shape[0]
-    L = np.full((nh, nc), np.nan, np.float32)
-    q = np.zeros((nh, nc), np.float32)
-    gam = np.full((nh, nc), np.nan, np.float32)
-    if usa.sum() < 6:
-        return L, q, gam
-    W = _nucleo(xy_c, xy_s[usa], SIGMA_OSS_KM)
-    z = z_s[usa].astype(np.float32)
-    for k in range(nh):
-        if not bagnato[k].any():
-            continue
-        a, b, zm, sdz, sdr, neff = retta_locale(W, z, TW[k, usa])
-        with np.errstate(all="ignore"):
-            Lk = (TW_NEVE - a) / b
-            fuori = np.maximum(0, np.abs(Lk - zm) - 2 * sdz)
-            qk = (np.clip((neff - 4) / 8, 0, 1) * np.clip((1.6 - sdr) / 1.0, 0, 1) * np.clip(1 - fuori / 600, 0, 1))
-            ok = (bagnato[k] & (neff >= 5) & (sdz >= 150) & (b <= -0.0015) & (b >= -0.010) & np.isfinite(Lk)
-                  & (Lk > -200) & (Lk < 4000) & (qk > 0.05))
-        q[k] = np.where(ok, np.minimum(qk, Q_OSS_MAX), 0)
-        L[k] = np.where(ok, Lk, np.nan)
-        gam[k] = np.where(ok, -b, np.nan)
-    return L, q, gam
-
-
-def ritocco_stazioni(misto, prec, ore, t0, stazioni, A, ore_oss, xy_c, shape, gam=None):
-    """Ultimo ritocco del limite finale (gia' con l'omotermia) con TUTTE le stazioni, anche di fondovalle,
-    mentre precipita: con l'aria rimescolata e quasi satura ogni stazione dice cosa cade alla sua quota,
-    quindi da' un limite puntuale z + (bulbo umido - 1,3)/gradiente, con il gradiente locale (piccolo con
-    la colonna vicina a 0 °C: li' le stazioni lontane dal limite non servono). Contano molto di piu' le
-    stazioni la cui quota e' vicina al limite della mappa in quel punto. La differenza con la mappa si allarga a ~6 km attorno a ogni stazione,
-    con prudenza dove le stazioni sono poche; l'ultima ora prosegue e si spegne in circa 6 ore.
-    Restituisce lo spostamento [ora, y, x] (m) e il numero di stazioni usate adesso."""
-    nore = len(ore)
-    rit = np.zeros((nore, xy_c.shape[0]), np.float32)
-    fid = np.zeros((nore, xy_c.shape[0]), np.float32)
-    if not len(stazioni):
-        return rit.reshape((nore,) + shape), fid.reshape((nore,) + shape), 0
-    lat = np.array([s_["lat"] for s_ in stazioni]); lon = np.array([s_["lon"] for s_ in stazioni])
-    z = np.array([s_["quota"] for s_ in stazioni], float)
-    K = _nucleo(xy_c, km(lat, lon), RITOCCO_SIGMA_KM)
-    Ls, Ps = campiona(misto, lat, lon), campiona(np.nan_to_num(prec), lat, lon)
-    Gs = campiona(gam, lat, lon) if gam is not None else np.full(Ls.shape, GAMMA_TW)
-    ultimo, usate = None, 0
-    for h, t in enumerate(ore):
-        if t > t0 or t not in ore_oss:
-            continue
-        k = ore_oss.index(t)
-        p_st = A["P"][k]
-        tw = np.where(np.isfinite(A["TW"][k]), A["TW"][k], np.where(np.nan_to_num(p_st) >= 0.2, A["T"][k] - 0.5, np.nan))
-        bagnato = (Ps[h] >= 0.3) | (np.nan_to_num(p_st) >= 0.2)
-        g_ = np.clip(np.where(np.isfinite(Gs[h]), Gs[h], GAMMA_TW), GAMMA_MIN, GAMMA_TW)
-        # limite puntuale dalla stazione (estrapolazione al massimo di 500 m dalla sua quota)
-        Lp = z + np.clip((tw - TW_NEVE) / g_, -RITOCCO_DIST_MAX, RITOCCO_DIST_MAX)
-        # contano le stazioni la cui quota e' vicina al limite della mappa li': sono quelle che dicono se
-        # la mappa sbaglia (una stazione 700 m sopra o sotto il limite dice poco su dove sta)
-        vic = np.abs(z - Ls[h])
-        ok = bagnato & np.isfinite(Lp) & np.isfinite(Ls[h]) & np.isfinite(z) & (vic <= RITOCCO_VICINANZA)
-        if ok.sum() < 3:
-            continue
-        w = np.where(ok, np.exp(-vic / RITOCCO_SCALA), 0.0).astype(np.float32)
-        r = np.where(ok, np.clip(Lp - Ls[h], -500, 500), 0.0).astype(np.float32)
-        num, den = K @ (w * r), K @ w
-        rit[h] = np.clip(num / (den + 0.3), -RITOCCO_MAX, RITOCCO_MAX)
-        fid[h] = den / (den + 0.3)
-        ultimo = h
-        if t == t0 or h == max(i for i, tt in enumerate(ore) if tt <= t0):
-            usate = int(ok.sum())
-    if ultimo is not None and (t0 - ore[ultimo]).total_seconds() <= 3 * 3600:
-        for h, t in enumerate(ore):
-            if h > ultimo:
-                dec = np.exp(-(t - ore[ultimo]).total_seconds() / 3600 / TAU_CORREZIONE)
-                rit[h], fid[h] = rit[ultimo] * dec, fid[ultimo] * dec
-    return rit.reshape((nore,) + shape), fid.reshape((nore,) + shape), usate
-
-
-def memoria_verifica(t0, tabella):
-    """Archivio della verifica dei modelli (stazioni/verifica_modelli.csv): una riga per modello e
-    esecuzione. Restituisce per modello gli errori medi degli ultimi giorni, pesati per numero di confronti
-    e con le esecuzioni piu' recenti che contano di piu' (circa un giorno e mezzo)."""
-    nome = os.path.join(D.CARTELLA_STAZIONI, "verifica_modelli.csv")
-    righe = []
-    if os.path.exists(nome):
-        with open(nome, newline="", encoding="utf-8") as f:
-            righe = [r for r in csv.DictReader(f, delimiter=";")]
-    ora = t0.strftime("%Y-%m-%dT%H:%MZ")
-    righe = [r for r in righe if r["ora_utc"] != ora]
-    for r in tabella:
-        righe.append({"ora_utc": ora, "modello": r["id"],
-                      "bias_t": "" if r["bias"] is None else f"{r['bias']:.3f}",
-                      "mse_t": "" if r["rmse"] is None else f"{r['rmse'] ** 2:.4f}", "n_t": r["confronti"],
-                      "bias_lim": "" if r.get("bias_lim") is None else f"{r['bias_lim']:.1f}",
-                      "mse_lim": "" if r.get("rmse_lim") is None else f"{r['rmse_lim'] ** 2:.0f}", "n_lim": r.get("confronti_lim", 0)})
-    limite = t0 - timedelta(days=10)
-    righe = [r for r in righe if datetime.strptime(r["ora_utc"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc) > limite]
-    os.makedirs(D.CARTELLA_STAZIONI, exist_ok=True)
-    campi = ["ora_utc", "modello", "bias_t", "mse_t", "n_t", "bias_lim", "mse_lim", "n_lim"]
-    with open(nome + ".part", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=campi, delimiter=";")
-        w.writeheader()
-        for r in righe:
-            w.writerow({k: r.get(k, "") for k in campi})
-    os.replace(nome + ".part", nome)
-    out = {}
-    for r in righe:
-        eta = (t0 - datetime.strptime(r["ora_utc"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)).total_seconds() / 3600
-        dec = np.exp(-eta / TAU_MEMORIA)
-        o = out.setdefault(r["modello"], {"st": 0.0, "nt": 0.0, "sl": 0.0, "nl": 0.0, "esecuzioni": 0})
-        o["esecuzioni"] += 1
-        if r["mse_t"] and int(r["n_t"] or 0) > 0:
-            n = min(int(r["n_t"]), 2000) * dec
-            o["st"] += n * float(r["mse_t"]); o["nt"] += n
-        if r["mse_lim"] and int(r["n_lim"] or 0) > 0:
-            n = min(int(r["n_lim"]), 2000) * dec
-            o["sl"] += n * float(r["mse_lim"]); o["nl"] += n
-    for o in out.values():
-        o["mse_t"] = o["st"] / o["nt"] if o["nt"] > 0 else np.nan
-        o["mse_lim"] = o["sl"] / o["nl"] if o["nl"] > 0 else np.nan
-    return out
-
-
-# ------------------------------------------------------------------ pesi dei modelli
 def campo_errori(xy_staz, errori, xy_celle, raggio=RAGGIO_PESI_KM):
     """Errore medio e quadratico medio di un modello attorno a ogni cella, con un nucleo gaussiano
     e un ritorno ai valori di tutta la regione dove le stazioni sono poche."""
@@ -677,7 +429,6 @@ def campo_errori(xy_staz, errori, xy_celle, raggio=RAGGIO_PESI_KM):
     return bias, mse, glob_b, glob_m
 
 
-# ------------------------------------------------------------------ esportazione
 def b64(a):
     return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode("ascii")
 
@@ -708,7 +459,6 @@ def ora_testo(t):
         "Wed", "mer").replace("Thu", "gio").replace("Fri", "ven").replace("Sat", "sab").replace("Sun", "dom")
 
 
-# ------------------------------------------------------------------ esecuzione
 def carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
     try:
         _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare)
@@ -738,6 +488,11 @@ def _carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare):
             D.storia_ruc(mod, ore, ore[ORE_INDIETRO])
         except Exception as err:
             print(f"  {m['nome']:13s} corse precedenti non disponibili ({type(err).__name__})")
+        try:
+            n_prof = D.profilo_ruc(mod, ore)
+            print(f"  {m['nome']:13s} profilo verticale: " + (f"{n_prof} ore" if n_prof else "non disponibile"))
+        except Exception as err:
+            print(f"  {m['nome']:13s} profilo verticale non disponibile ({type(err).__name__})")
 
     interp = Interpolatore(mod["lat"], mod["lon"], mod["hsurf"])
     ig, wg = interp.verso(LAT.ravel(), LON.ravel())
@@ -818,24 +573,6 @@ def stima_sotto_suolo(modelli, per_modello):
         print("  limite appoggiato al terreno del modello, stimato dalle zone vicine: " + "; ".join(righe))
 
 
-def _con_tetto(w, ok, tetto):
-    """Pesi normalizzati sui modelli disponibili, nessuno oltre il tetto (quando i modelli sono abbastanza)."""
-    w = np.where(ok, w, 0.0)
-    w = w / np.maximum(w.sum(0, keepdims=True), 1e-12)
-    n = ok.sum(0, keepdims=True)
-    for _ in range(5):
-        w = np.where(ok & (n * tetto >= 1), np.minimum(w, tetto), w)
-        w = w / np.maximum(w.sum(0, keepdims=True), 1e-12)
-    return w
-
-
-def _media_nan(a):
-    """Media sul primo asse ignorando i NaN, senza avvisi dove sono tutti NaN."""
-    ok = np.isfinite(a)
-    n = ok.sum(0)
-    return np.where(n > 0, np.where(ok, a, 0).sum(0) / np.maximum(n, 1), np.nan)
-
-
 def _liscia(a, celle):
     """Media gaussiana di un campo con buchi (NaN), per non far dipendere i pesi da una sola cella."""
     from scipy.ndimage import gaussian_filter
@@ -845,347 +582,564 @@ def _liscia(a, celle):
     return np.where(den > 0.05, num / np.maximum(den, 1e-9), np.nan)
 
 
-def esegui(cartella=".", apri=True):
+# ------------------------------------------------------------------ miscela, precipitazione, fusione
+def miscela(stato, ids, per_modello, ore, t0):
+    """Limite della miscela con pesi e distorsioni imparate per anticipo. Restituisce limite, precipitazione, disaccordo
+    [ora, cella], pesi [modello, ora] e limite di ogni modello gia' senza distorsione."""
+    nmod, nore = len(ids), len(ore)
+    lim = np.stack([per_modello[k]["campi"]["lim"].reshape(nore, -1) for k in ids])
+    prec = np.stack([per_modello[k]["campi"]["prec"].reshape(nore, -1) for k in ids])
+    copre = np.isfinite(lim).mean(axis=2) > 0.5
+    fine = [int(np.where(c)[0].max()) if c.any() else -1 for c in copre]
+    # pesi al centro di ogni fascia di anticipo, poi interpolati: niente salti da un'ora all'altra
+    centri = np.array([(a + b) / 2 for a, b in IM.FASCE])
+    W_, B_ = zip(*[IM.pesi_modelli(stato, ids, int(c), breve=(MODELLO_RUC,))[:2] for c in centri])
+    W_, B_ = np.array(W_), np.array(B_)
+    N_ = lim.shape[2]
+    misto, prec_m, spread = (np.full((nore, N_), np.nan, np.float32) for _ in range(3))
+    pesi = np.zeros((nmod, nore), np.float32)
+    pesi_c = np.zeros((nmod, nore, N_), np.float32)
+    Lc = np.full(lim.shape, np.nan, np.float32)
+    for h, t in enumerate(ore):
+        ant = max(0.0, (t - t0).total_seconds() / 3600)
+        w = np.array([np.interp(ant, centri, W_[:, i]) for i in range(nmod)])
+        b = np.array([np.interp(ant, centri, B_[:, i]) for i in range(nmod)])
+        w = w * np.array([1.0 if fine[i] >= nore - 1 else np.clip((fine[i] - h + 1) / ORE_USCITA, 0, 1) for i in range(nmod)])
+        Lc[:, h] = lim[:, h] - (b / GAMMA_TW)[:, None]
+        ok = np.isfinite(lim[:, h])
+        ww = np.where(ok, w[:, None], 0.0)
+        vuoti = (ww.sum(0) <= 0) & ok.any(0)
+        ww = np.where(vuoti[None], ok.astype(float), ww)
+        s = ww.sum(0)
+        ww = ww / np.maximum(s, 1e-9)
+        misto[h] = np.where(ok.any(0), (ww * np.nan_to_num(Lc[:, h])).sum(0), np.nan)
+        okp = np.isfinite(prec[:, h])
+        wp = np.where(okp, np.maximum(w, 1e-4)[:, None], 0.0)
+        prec_m[h] = np.where(okp.any(0), (wp * np.nan_to_num(prec[:, h])).sum(0) / np.maximum(wp.sum(0), 1e-9), np.nan)
+        dev = np.where(ok, Lc[:, h] - np.nan_to_num(misto[h])[None], 0)
+        spread[h] = np.where(ok.sum(0) > 1, np.sqrt((ww * dev ** 2).sum(0)), np.nan)
+        pesi_c[:, h] = ww
+        pesi[:, h] = ww.mean(1)
+    return misto, prec_m, spread, pesi_c, Lc
+
+
+def precipitazione_osservata(prec_m, ore, t0, stazioni, A, ore_oss, xy_c, xy_s, raggio=12.0):
+    """Nelle ore passate la precipitazione dei modelli si corregge con i pluviometri: conta per sapere quanta neve
+    ha gia' fuso nell'aria delle valli e dove sta davvero precipitando."""
+    P = np.nan_to_num(prec_m).copy()
+    if not len(stazioni):
+        return P, 0
+    con = np.isfinite(A["P"]).any(0)
+    if con.sum() < 5:
+        return P, 0
+    lat = np.array([s["lat"] for s in stazioni])[con]; lon = np.array([s["lon"] for s in stazioni])[con]
+    W = _nucleo(xy_c, xy_s[con], raggio)
+    ny, nx = D.GRIGLIA["ny"], D.GRIGLIA["nx"]
+    for h, t in enumerate(ore):
+        if t > t0 or t not in ore_oss:
+            continue
+        o = np.clip(A["P"][ore_oss.index(t)][con], 0, 40)
+        ok = np.isfinite(o)
+        if ok.sum() < 5:
+            continue
+        mod = campiona(P[h].reshape(1, ny, nx), lat, lon)[0]
+        num = W[:, ok] @ (o - mod)[ok].astype(np.float32)
+        den = W[:, ok].sum(1)
+        P[h] = np.maximum(0, P[h] + num / (den + 0.7))
+    return P, int(con.sum())
+
+
+def fusione_calcolata(ter, limite, prec):
+    """Raffreddamento (°C) dell'aria di valle dovuto alla fusione, per la parte che i modelli non vedono: nelle valli
+    la neve di tutta l'area fonde in un volume d'aria minore (fattore F). L'aria si rinnova in circa 6 ore."""
+    k = 334000.0 / (1.2 * 1005.0)            # K*m per mm di precipitazione fusa
+    nore = limite.shape[0]
+    ny, nx = ter["fondo"].shape
+    out = np.zeros_like(limite, dtype=np.float32)
+    c = np.zeros(ny * nx)
+    for h in range(nore):
+        F, H = fattore_valle(ter, np.nan_to_num(limite[h], nan=-999).reshape(ny, nx))
+        F, H, P = F.ravel(), H.ravel(), np.nan_to_num(prec[h])
+        c = c * np.exp(-1.0 / TAU_FUSIONE) + np.where((H > 50) & (P > 0.1), (F - 1) * k * P / np.maximum(H, 300.0), 0.0)
+        out[h] = np.minimum(c, FUSIONE_MAX)
+    return out
+
+
+def somma_mobile(P, ore_=6):
+    c = np.concatenate([np.zeros((1,) + P.shape[1:]), np.cumsum(P, axis=0)])
+    n = P.shape[0]
+    return np.stack([c[h + 1] - c[max(0, h + 1 - ore_)] for h in range(n)]).astype(np.float32)
+
+
+# ------------------------------------------------------------------ profilo dei modelli
+def profili_modelli(ter, ore, ids, per_modello, pesi, misto):
+    """Temperatura e bulbo umido [ora, quota, cella] dai modelli che danno il profilo verticale, spostati in quota in
+    modo che il bulbo umido passi per +1,3 °C proprio al limite della miscela (che usa tutti i modelli)."""
+    con = [i for i in ids if "hs" in per_modello[i]["campi"]]
+    nore, N_ = misto.shape
+    nq = AN.QUOTE.size
+    T, TW = np.full((nore, nq, N_), np.nan, np.float32), np.full((nore, nq, N_), np.nan, np.float32)
+    usati = set()
+    for h in range(nore):
+        pt, pw, w = [], [], []
+        for i in con:
+            c = per_modello[i]["campi"]
+            liv = [p for p in LIVELLI_PROFILO if f"pt_{p}" in c and np.isfinite(c[f"pt_{p}"][h]).mean() > 0.5]
+            if len(liv) < 3 or not np.isfinite(c["t2"][h]).any():
+                continue
+            zs = np.nan_to_num(c["hs"].ravel())
+            zz = [c[f"pz_{p}"][h].ravel() for p in liv]
+            pt.append(PR.profilo_su_quote([c[f"pt_{p}"][h].ravel() for p in liv], zz, c["t2"][h].ravel(), zs, 0.0060))
+            pw.append(PR.profilo_su_quote([c[f"pw_{p}"][h].ravel() for p in liv], zz, c["tw2"][h].ravel(), zs, GAMMA_TW))
+            w.append(max(float(pesi[ids.index(i), h]), 0.02))
+            usati.add(i)
+        L = misto[h]
+        if pt:
+            ww = np.array(w)[:, None, None]
+            ok = np.stack([np.isfinite(x) for x in pw])
+            s = (ww * ok).sum(0)
+            t_ = np.where(s > 0, (ww * np.nan_to_num(np.stack(pt)) * ok).sum(0) / np.maximum(s, 1e-9), np.nan)
+            w_ = np.where(s > 0, (ww * np.nan_to_num(np.stack(pw)) * ok).sum(0) / np.maximum(s, 1e-9), np.nan)
+            t_, w_ = AN.completa_profilo(t_), AN.completa_profilo(w_)
+            dz = np.clip(np.nan_to_num(L - AN.quota_soglia(w_, TW_NEVE)), -900, 900)
+            dz = np.nan_to_num(_liscia(dz.reshape(ter["fondo"].shape), 1.0).ravel())
+            T[h], TW[h] = AN.sposta_profilo(t_, dz), AN.sposta_profilo(w_, dz)
+        else:                                                      # nessun profilo: gradiente umido attorno al limite
+            TW[h] = TW_NEVE + GAMMA_TW * (np.nan_to_num(L, nan=1500.0)[None, :] - AN.QUOTE[:, None])
+            T[h] = TW[h] + 0.2
+    return T, TW, [i for i in con if i in usati]
+
+
+# ------------------------------------------------------------------ letture delle stazioni e segnalazioni
+def letture(t0, stazioni, A, ultima, ore_oss, P_cella, ore, cella_s):
+    """Elenco delle letture usate per correggere il profilo: stazione, ora (rispetto a t0), bulbo umido, errore
+    aggiuntivo. Ogni lettura conta all'ora in cui e' stata fatta davvero e una volta sola."""
+    j_, o_, y_, e_ = [], [], [], []
+    viste = set()
+
+    def aggiungi(M, k, base, h_cella):
+        tw, dt = M["TW"][k], M["DT"][k]
+        for j in np.where(np.isfinite(tw))[0]:
+            quando = round(base + float(dt[j]), 2)
+            if (j, quando) in viste:
+                continue
+            viste.add((j, quando))
+            p, ur = M["P"][k, j], M["UR"][k, j]
+            pc = P_cella[h_cella, cella_s[j]]
+            if np.nan_to_num(p) >= 0.2 or (pc >= 0.2 and (not np.isfinite(p) or p > 0)):
+                extra = 0.0
+            elif np.isfinite(ur) and ur >= 92:
+                extra = 0.20
+            else:                                                  # aria secca: il bulbo umido dice meno su dopo
+                extra = 0.50
+            if M["TW_stimato"][k, j]:
+                extra = np.hypot(extra, 0.35)
+            j_.append(j); o_.append(quando); y_.append(float(tw[j])); e_.append(extra)
+    ora_vera = (D.adesso_utc() - t0).total_seconds() / 3600
+    if ora_vera > 0.15:
+        aggiungi(ultima, 0, ora_vera, ore.index(t0))
+    for d in ORE_LETTURE:
+        t = t0 - timedelta(hours=d)
+        if t in ore_oss and t in ore:
+            aggiungi(A, ore_oss.index(t), -float(d), ore.index(t))
+    return np.array(j_, int), np.array(o_, float), np.array(y_, float), np.array(e_, float)
+
+
+FENOMENI = {"neve": 1, "nevica": 1, "neve bagnata": 0.5, "mista": 0.5, "misto": 0.5, "nevischio": 0.5, "pioggia": 0, "piove": 0}
+
+
+def leggi_segnalazioni(t0, stazioni, nome=None):
+    """stazioni/segnalazioni.csv: cosa cade davvero in un posto, scritto a mano. Colonne: data_ora (ora italiana,
+    2026-12-22 08:30); luogo; quota; fenomeno (neve, mista, pioggia); lat; lon; note. Senza lat e lon il luogo si cerca
+    tra le localita' della mappa e i nomi delle stazioni."""
+    nome = nome or os.path.join(D.CARTELLA_STAZIONI, "segnalazioni.csv")
+    out = []
+    if not os.path.exists(nome):
+        return out
+    with open(nome, newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f, delimiter=";"):
+            r = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items() if isinstance(v, str) or v is None}
+            if not r.get("data_ora") or r["data_ora"].startswith("#"):
+                continue
+            t = None
+            for forma in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%y %H:%M", "%Y-%m-%dT%H:%M"):
+                try:
+                    t = datetime.strptime(r["data_ora"], forma).replace(tzinfo=D.TZ).astimezone(timezone.utc)
+                    break
+                except ValueError:
+                    pass
+            fen = FENOMENI.get(r.get("fenomeno", "").lower())
+            if t is None or fen is None:
+                print(f"  segnalazione non capita: {r}")
+                continue
+            lat, lon, q = D._numero(r.get("lat")), D._numero(r.get("lon")), D._numero(r.get("quota"))
+            if lat is None or lon is None:
+                luogo = r.get("luogo", "").lower()
+                trovati = [(a, b, c) for n, a, b, c in LOCALITA if luogo and n.lower() == luogo] or \
+                          [(s["lat"], s["lon"], s["quota"]) for s in stazioni if luogo and s["nome"].lower().startswith(luogo)]
+                if not trovati:
+                    print(f"  segnalazione senza posizione: «{r.get('luogo')}» non trovato, aggiungi lat e lon")
+                    continue
+                lat, lon = trovati[0][0], trovati[0][1]
+                q = q if q is not None else trovati[0][2]
+            if q is None or not (D.BBOX[0] <= lon <= D.BBOX[1] and D.BBOX[2] <= lat <= D.BBOX[3]):
+                print(f"  segnalazione senza quota o fuori dalla mappa: {r.get('luogo')}")
+                continue
+            out.append({"t": t, "luogo": r.get("luogo", ""), "lat": lat, "lon": lon, "quota": float(q), "fase": fen,
+                        "ore": (t - t0).total_seconds() / 3600, "peso": 1.0, "chiave": f"{r['data_ora']}|{r.get('luogo')}|{r.get('fenomeno')}"})
+    return out
+
+
+def neve_dai_sensori(t0, stazioni, A, ore_oss):
+    """Fase osservata dai sensori di altezza neve: cresce di almeno 3 cm in 3 ore mentre precipita = neve; almeno 5 mm
+    in 3 ore senza crescita, con bulbo umido poco sopra zero = non neve."""
+    out = []
+    for h in range(3, len(ore_oss)):
+        t = ore_oss[h]
+        d = (t - t0).total_seconds() / 3600
+        if d < -6:
+            continue
+        dhs = A["HS"][h] - A["HS"][h - 3]
+        p3 = np.nansum(A["P"][h - 2:h + 1], axis=0)
+        for j in np.where(np.isfinite(dhs) & np.isfinite(A["TW"][h]))[0]:
+            tw = float(A["TW"][h, j])
+            neve = dhs[j] >= 3 and (p3[j] >= 1 or np.nan_to_num(A["UR"][h, j]) >= 92) and tw < 3
+            no = p3[j] >= 5 and dhs[j] <= 0 and 0.3 <= tw <= 2.6
+            if neve or no:
+                s = stazioni[j]
+                out.append({"t": t, "luogo": s["nome"], "lat": s["lat"], "lon": s["lon"], "quota": float(s["quota"]), "fase": 1 if neve else 0,
+                            "ore": d - 1.5, "peso": 0.4, "tw": tw, "chiave": f"HS|{s['rete']}|{s['codice']}|{t:%Y%m%dT%H}"})
+    return out
+
+
+# ------------------------------------------------------------------ limite, fascia e margine dal profilo
+def quote_dal_profilo(TW, P, soglia):
+    """Limite neve e spessore della fascia mista sopra e sotto il limite [ora, cella]."""
+    L, su, giu, _ = zip(*[AN.limite_neve(TW[h], P[h], soglia) for h in range(TW.shape[0])])
+    lim = lambda x: np.clip(np.stack(x), FASCIA_MIN, FASCIA_MAX).astype(np.float32)
+    return np.stack(L).astype(np.float32), lim(su), lim(giu)
+
+
+def margine(an, stato, ore, t0, ter, xy_c, L, TW, spread, passo=3):
+    """Margine di errore del limite (± m) e del bulbo umido (± °C): incertezza dell'analisi, che cresce lontano dalle
+    stazioni, nelle valli e andando avanti nel tempo, piu' il disaccordo dei modelli; tarato con gli errori passati."""
+    ny, nx = ter["fondo"].shape
+    gi, gj = np.meshgrid(np.arange(0, ny, passo), np.arange(0, nx, passo), indexing="ij")
+    c = (gi * nx + gj).ravel()
+    fondo = ter["fondo"].ravel()[c].astype(float)
+    nodi = [h for h, t in enumerate(ore) if (t - t0).total_seconds() / 3600 in (-6, -3, -1, 0, 1, 2, 4, 7, 11, 16, 24, 36)]
+    S = np.zeros((len(nodi),) + gi.shape)
+    for k, h in enumerate(nodi):
+        z = np.clip(L[h][c], AN.QUOTE[0], AN.QUOTE[-1])
+        z = np.maximum(z, fondo)                                   # sotto il fondovalle il limite non si misura
+        v = AN.valle(ter, gi.ravel(), gj.ravel(), z, QUOTE_IPSO)
+        _, var = an.punti(xy_c[c], z, fondo, v, np.full(c.size, (ore[h] - t0).total_seconds() / 3600), varianza=True)
+        S[k] = np.sqrt(var).reshape(gi.shape)
+    from scipy.ndimage import map_coordinates
+    yy, xx = np.meshgrid(np.arange(ny) / passo, np.arange(nx) / passo, indexing="ij")
+    Sf = np.stack([map_coordinates(s, [yy, xx], order=1, mode="nearest").ravel() for s in S])
+    sig_t = np.zeros(L.shape, np.float32)
+    for h in range(len(ore)):
+        k = np.clip(np.searchsorted(nodi, h, side="right") - 1, 0, len(nodi) - 2)
+        f = np.clip((h - nodi[k]) / max(nodi[k + 1] - nodi[k], 1), 0, 1)
+        ant = max(1, int((ore[h] - t0).total_seconds() / 3600))
+        dis = 0.5 * GAMMA_TW * np.nan_to_num(spread[h]) * min(1.0, max(0.25, ant / 12.0))
+        sig_t[h] = np.sqrt((Sf[k] * (1 - f) + Sf[k + 1] * f) ** 2 + dis ** 2) * IM.fattore_margine(stato, ant)
+    g = np.stack([AN.gradiente_al_limite(TW[h], L[h]) for h in range(len(ore))])
+    g = np.maximum(g, 0.0027)
+    return np.minimum(sig_t / g, 900).astype(np.float32), sig_t
+
+
+# ------------------------------------------------------------------ esecuzione
+def esegui(cartella=".", apri=True, adesso=None, ripasso=False):
+    """adesso: ora (UTC) da simulare, per ripassare i giorni passati; ripasso=True: impara e archivia, senza mappa."""
     os.chdir(cartella)
+    if adesso is not None:
+        D.imposta_ora(adesso)
     t_inizio = time.time()
-    adesso = datetime.now(timezone.utc)
-    t0 = adesso.replace(minute=0, second=0, microsecond=0)
+    t0 = D.adesso_utc().replace(minute=0, second=0, microsecond=0)
     ore = [t0 + timedelta(hours=h) for h in range(-ORE_INDIETRO, ORE_AVANTI + 1)]
     print(f"Ora di riferimento: {ora_testo(t0)} (ora italiana)\n")
 
     # 1. terreno
     print("1) Terreno")
-    dem = D.carica_dem()
-    ter = analisi_terreno(dem)
+    ter = analisi_terreno(D.carica_dem())
     if ter is None:
-        print("  DEM non disponibile: niente omotermia e niente controllo della posizione delle stazioni")
+        raise RuntimeError("terreno non disponibile: il DEM serve per riconoscere le valli")
+    LAT, LON = griglia_comune()
+    nore, ny, nx = len(ore), LAT.shape[0], LAT.shape[1]
+    N_ = ny * nx
+    xy_c, fondo_c = km(LAT.ravel(), LON.ravel()), ter["fondo"].ravel().astype(float)
 
     # 2. modelli
     print("\n2) Modelli")
-    LAT, LON = griglia_comune()
-    modelli, per_modello = [], {}
-    da_riprovare = []
+    modelli, per_modello, da_riprovare = [], {}, []
     for giro in (1, 2):
         lista = D.MODELLI if giro == 1 else da_riprovare
         if giro == 2 and lista:
             print("  nuovo tentativo per: " + ", ".join(m["nome"] for m in lista))
         for m in lista:
+            if ripasso and m["fonte"] == "dwd":
+                continue                                           # il DWD conserva solo le ultime 24 ore
             carica_modello(m, ore, LAT, LON, modelli, per_modello, da_riprovare if giro == 1 else None)
     modelli.sort(key=lambda m: D.MODELLI.index(m))
     if not modelli:
         raise RuntimeError("nessun modello disponibile")
-
     stima_sotto_suolo(modelli, per_modello)
+    ids = [m["id"] for m in modelli]
+    nmod = len(ids)
 
     # 3. stazioni
     print("\n3) Stazioni")
     ore_oss = [t0 - timedelta(hours=h) for h in range(ORE_OSSERVAZIONI - 1, -1, -1)]
-    stazioni, A = D.tutte_le_stazioni(ore_oss)
+    stazioni, A, ultima, _ = D.tutte_le_stazioni(ore_oss)
+    dentro = [j for j, s in enumerate(stazioni) if LON[0, 0] <= s["lon"] <= LON[0, -1] and LAT[-1, 0] <= s["lat"] <= LAT[0, 0]]
+    if len(dentro) < len(stazioni):
+        stazioni = [stazioni[j] for j in dentro]
+        A, ultima = ({k: v[:, dentro] for k, v in M.items()} for M in (A, ultima))
     A, scartati = controllo_qualita(stazioni, A)
-    if scartati:
-        print(f"  controllo di qualità: scartati {scartati} valori di temperatura troppo diversi dalle stazioni vicine")
+    ultima, sc2 = controllo_qualita(stazioni, ultima)
+    if scartati + sc2:
+        print(f"  controllo di qualità: scartati {scartati + sc2} valori di temperatura troppo diversi dalle stazioni vicine")
     tpi = tpi_stazioni(ter, stazioni)
     libera, residuo = stazioni_libere(stazioni, A["T"], tpi, os.path.join(D.CARTELLA_STAZIONI, "rappresentativita.csv"))
-    print(f"  {len(stazioni)} stazioni, {int(libera.sum())} di libera atmosfera")
+    ns = len(stazioni)
+    lat_s = np.array([s["lat"] for s in stazioni], float); lon_s = np.array([s["lon"] for s in stazioni], float)
+    z_s = np.array([s["quota"] for s in stazioni], float)
+    xy_s = km(lat_s, lon_s) if ns else np.zeros((0, 2))
+    g = D.GRIGLIA
+    iy_s = np.clip(np.round((g["lat_n"] - lat_s) / g["dlat"]), 0, ny - 1).astype(int)
+    ix_s = np.clip(np.round((lon_s - g["lon0"]) / g["dlon"]), 0, nx - 1).astype(int)
+    cella_s = iy_s * nx + ix_s
+    v_s = AN.valle(ter, iy_s, ix_s, z_s, QUOTE_IPSO) if ns else np.zeros(0)
+    con_dati = int((np.isfinite(ultima["T"][0]) | np.isfinite(A["T"][-1])).sum()) if ns else 0
+    print(f"  {ns} stazioni, {con_dati} con un dato dell'ultima ora, {int(np.isfinite(A['P']).any(0).sum())} pluviometri, "
+          f"{int((v_s > 0.6).sum())} in valle")
 
-    # 4. confronto modelli - stazioni nelle ore passate
-    print("\n4) Confronto con le stazioni (ultime ore, solo stazioni di libera atmosfera)")
+    # 4. verifica delle previsioni passate e apprendimento
+    print("\n4) Verifica delle previsioni passate")
+    stato = IM.carica(D.CARTELLA_STAZIONI)
+    verificate = IM.verifica(stato, t0, stazioni, v_s, A, ore_oss, cartella_stazioni=D.CARTELLA_STAZIONI)
+    print(f"  {verificate} ore con precipitazione confrontate con le previsioni archiviate")
     ore_ver = [t for t in ore if t <= t0 and t in ore_oss]
     k_oss = {t: ore_oss.index(t) for t in ore_ver}
-    lat_s = np.array([s["lat"] for s in stazioni]); lon_s = np.array([s["lon"] for s in stazioni])
-    z_s = np.array([s["quota"] for s in stazioni], float)
-    xy_s = km(lat_s, lon_s)
-    xy_c = km(LAT.ravel(), LON.ravel())
-    mod_in_staz = {}
-    tabella = []
+    mod_in_staz, tabella = {}, []
+    oss_t = np.stack([A["T"][k_oss[t]] for t in ore_ver]) if ns else np.zeros((len(ore_ver), 0))
     for m in modelli:
         pm = per_modello[m["id"]]
-        i, w, dz = pm["interp"].stazioni(lat_s, lon_s, z_s) if len(stazioni) else (None, None, None)
-        serie = np.full((len(ore_ver), len(stazioni)), np.nan)
-        ver_t = pm["mod"].get("verifica_t")              # RUC: previsioni fatte 3 ore prima
-        for h, t in enumerate(ore_ver):
-            if not len(stazioni):
-                continue
-            if ver_t is not None:
-                if t in ver_t:
-                    serie[h] = pm["interp"].in_stazione(ver_t[t], i, w, dz)
-            elif t in pm["nativi"]:
-                serie[h] = pm["interp"].in_stazione(pm["nativi"][t]["t"], i, w, dz)
+        serie = np.full((len(ore_ver), ns), np.nan)
+        if ns:
+            i, w, dz = pm["interp"].stazioni(lat_s, lon_s, z_s)
+            ver_t = pm["mod"].get("verifica_t")                    # RUC: previsioni fatte 3 ore prima
+            for h, t in enumerate(ore_ver):
+                if ver_t is not None:
+                    if t in ver_t:
+                        serie[h] = pm["interp"].in_stazione(ver_t[t], i, w, dz)
+                elif t in pm["nativi"]:
+                    serie[h] = pm["interp"].in_stazione(pm["nativi"][t]["t"], i, w, dz)
         mod_in_staz[m["id"]] = serie
-        oss = np.stack([A["T"][k_oss[t]] for t in ore_ver]) if ore_ver and len(stazioni) else np.zeros((0, len(stazioni)))
-        err = serie - oss
-        err[:, ~libera] = np.nan
-        bias, mse, gb, gm = campo_errori(xy_s, err, xy_c) if err.size else (None, None, np.nan, np.nan)
-        pm["bias"], pm["mse"] = bias, mse
-        n = int(np.isfinite(err).sum())
+        err = np.where(libera[None, :] if ns else True, serie - oss_t, np.nan)
+        _, mse, gb, gm = campo_errori(xy_s, err, xy_c) if err.size else (None, None, np.nan, np.nan)
+        pm["mse"] = mse
         tabella.append({"id": m["id"], "nome": m["nome"], "corsa": ora_testo(pm["mod"]["corsa"]),
                         "bias": None if not np.isfinite(gb) else round(gb, 2),
-                        "rmse": None if not np.isfinite(gm) else round(float(np.sqrt(gm)), 2), "confronti": n})
-    # limite misurato dalle stazioni di libera atmosfera mentre precipita, e verifica dei modelli sul limite
-    nore, ny, nx = len(ore), LAT.shape[0], LAT.shape[1]
-    N_ = ny * nx
-    ids = [m["id"] for m in modelli]
-    nmod = len(ids)
-    oss = {"ore": ore_ver, "L": np.full((len(ore_ver), N_), np.nan, np.float32),
-           "q": np.zeros((len(ore_ver), N_), np.float32), "gam": np.full((len(ore_ver), N_), np.nan, np.float32)}
-    if ore_ver and len(stazioni):
-        tw_o = np.stack([np.where(np.isfinite(A["TW"][k_oss[t]]), A["TW"][k_oss[t]], A["T"][k_oss[t]] - 0.5) for t in ore_ver])
-        p_mod = np.stack([np.nanmean(np.stack([per_modello[i]["campi"]["prec"][ore.index(t)].ravel() for i in ids]), axis=0)
-                          for t in ore_ver])
-        con_p = np.isfinite(A["P"][[k_oss[t] for t in ore_ver]]).any(axis=0)
-        p_sta = np.zeros_like(p_mod)
-        if con_p.sum() >= 5:
-            Wp = _nucleo(xy_c, xy_s[con_p], 10.0)
-            for k, t in enumerate(ore_ver):
-                pv = A["P"][k_oss[t]][con_p]
-                mm_ = np.isfinite(pv).astype(np.float32)
-                with np.errstate(all="ignore"):
-                    p_sta[k] = np.nan_to_num((Wp @ np.nan_to_num(pv)) / (Wp @ mm_))
-        bagnato = (np.nan_to_num(p_mod) >= 0.2) | (p_sta >= 0.2)
-        usa = libera & np.isfinite(z_s)
-        oss["L"], oss["q"], oss["gam"] = limite_dalle_stazioni(xy_c, xy_s, z_s, tw_o, usa, bagnato)
-        n_oss = int((oss["q"] >= 0.3).sum())
-        if n_oss:
-            print(f"  limite misurato dalle stazioni mentre precipita: {sum(int((x >= 0.3).any()) for x in oss['q'])} ore, "
-                  f"{n_oss} celle-ora; mediana {np.nanmedian(oss['L'][oss['q'] >= 0.3]):.0f} m")
-        else:
-            print("  limite misurato dalle stazioni: nessuna ora con precipitazione e stazioni sufficienti")
-    for r, m in zip(tabella, modelli):
-        c = per_modello[m["id"]]["campi"]
-        ver_l = per_modello[m["id"]]["mod"].get("verifica_campi") is not None      # RUC: limite a 3 ore di anticipo
-        se, sq, sw, n = 0.0, 0.0, 0.0, 0
-        for k, t in enumerate(ore_ver):
-            qk = oss["q"][k]
-            if not (qk >= 0.3).any():
-                continue
-            if ver_l:
-                if t not in c.get("lim_ver", {}):
-                    continue
-                Lm = c["lim_ver"][t][0].ravel()
-            else:
-                Lm = c["lim"][ore.index(t)].ravel()
-            e = Lm - oss["L"][k]
-            ok = (qk >= 0.3) & np.isfinite(e)
-            se += float((qk[ok] * e[ok]).sum()); sq += float((qk[ok] * e[ok] ** 2).sum()); sw += float(qk[ok].sum()); n += int(ok.sum())
-        r["bias_lim"] = round(se / sw) if sw > 0 else None
-        r["rmse_lim"] = round(float(np.sqrt(sq / sw))) if sw > 0 else None
-        r["confronti_lim"] = n
-    memoria = memoria_verifica(t0, tabella)
-    for r in tabella:
-        mm_ = memoria.get(r["id"], {})
-        r["rmse_mem"] = None if not np.isfinite(mm_.get("mse_t", np.nan)) else round(float(np.sqrt(mm_["mse_t"])), 2)
-        r["rmse_lim_mem"] = None if not np.isfinite(mm_.get("mse_lim", np.nan)) else round(float(np.sqrt(mm_["mse_lim"])))
-        r["esecuzioni"] = mm_.get("esecuzioni", 0)
+                        "rmse": None if not np.isfinite(gm) else round(float(np.sqrt(gm)), 2), "confronti": int(np.isfinite(err).sum())})
 
-    # 5. miscela dei modelli pesata con le stazioni
-    print("\n5) Miscela dei modelli pesata con le stazioni")
-    # errore locale delle ultime ore (temperatura, stazioni entro ~30 km)
-    mse_tutti = np.stack([per_modello[k]["mse"] if per_modello[k]["mse"] is not None else np.full(N_, np.nan) for k in ids])
-    if np.isfinite(mse_tutti).any():
-        mse_tutti = np.where(np.isfinite(mse_tutti), mse_tutti, np.nanmax(mse_tutti, axis=0, keepdims=True))
-    else:
-        mse_tutti = np.full((nmod, N_), 1.0)
-    w_loc = 1.0 / np.maximum(mse_tutti, 0.09)
-    w_loc /= w_loc.sum(0, keepdims=True)
-    # abilita' degli ultimi giorni (in metri di limite): temperatura convertita e, quando ci sono abbastanza
-    # confronti per tutti i modelli, anche l'errore sul limite misurato dalle stazioni
-    m_t = np.array([memoria.get(i, {}).get("mse_t", np.nan) for i in ids])
-    m_l = np.array([memoria.get(i, {}).get("mse_lim", np.nan) for i in ids])
-    n_l = np.array([memoria.get(i, {}).get("nl", 0.0) for i in ids])
-    sk = (FORZA_CORREZIONE / GAMMA_TW) ** 2 * m_t
-    if np.isfinite(sk).any():
-        sk = np.where(np.isfinite(sk), sk, np.nanmax(sk))
-    else:
-        sk = np.ones(nmod)
-    sul_limite = bool(np.all(np.isfinite(m_l) & (n_l >= MIN_CONFRONTI_LIMITE)))
-    if sul_limite:
-        sk = 0.5 * sk + 0.5 * m_l
-    w_mem = 1.0 / np.maximum(sk, 40.0 ** 2)
-    w_mem /= w_mem.sum()
-    bias_tutti = np.stack([np.nan_to_num(per_modello[k]["bias"]) if per_modello[k]["bias"] is not None else np.zeros(N_) for k in ids])
-    lim = np.stack([per_modello[k]["campi"]["lim"] for k in ids]).reshape(nmod, nore, N_)
-    prec = np.nan_to_num(np.stack([per_modello[k]["campi"]["prec"] for k in ids]).reshape(nmod, nore, N_))
-    irc = ids.index(MODELLO_RUC) if MODELLO_RUC in ids else None
-    # ultima ora coperta da ogni modello: chi finisce prima della finestra esce gradualmente (niente salti)
-    copre = np.isfinite(lim).mean(axis=2) > 0.5
-    fine_m = [int(np.where(copre[i])[0].max()) if copre[i].any() else -1 for i in range(nmod)]
-    misto = np.full((nore, N_), np.nan, np.float32)
-    prec_m = np.full((nore, N_), np.nan, np.float32)
-    spread = np.full((nore, N_), np.nan, np.float32)
-    migliore = np.full((nore, N_), 255, np.uint8)
-    pesi_ora = np.zeros((nmod, nore, N_), np.float32)
-    Lc = np.full((nmod, nore, N_), np.nan, np.float32)
-    for h, t in enumerate(ore):
-        tau = max(0.0, (t - t0).total_seconds() / 3600)
-        a = np.exp(-tau / TAU_PESI)
-        w = a * (0.5 * w_loc + 0.5 * w_mem[:, None]) + (1 - a) * w_mem[:, None]
-        if irc is not None:                               # il RUC riparte ogni ora dalle osservazioni
-            w[irc] = w[irc] * (1 + VANTAGGIO_RUC * np.exp(-tau / 3.0))
-        uscita = np.array([1.0 if fine_m[i] >= nore - 1 else np.clip((fine_m[i] - h + 1) / ORE_USCITA, 0, 1) for i in range(nmod)])
-        w = w * uscita[:, None]
-        ok = np.isfinite(lim[:, h])
-        w = np.where(ok, w, 0.0)
-        vuoti = (w.sum(0) <= 0) & ok.any(0)
-        w = np.where(vuoti[None, :], ok.astype(float), w)
-        w = _con_tetto(w, ok, PESO_MAX) if nmod > 2 else w / np.maximum(w.sum(0, keepdims=True), 1e-12)
-        # correzione con l'errore di temperatura delle stazioni: meta' dell'errore, al massimo 150 m, si spegne in ~6 ore
-        corr = np.clip(-FORZA_CORREZIONE * np.exp(-tau / TAU_CORREZIONE) * bias_tutti / GAMMA_TW, -CORREZIONE_MAX, CORREZIONE_MAX)
-        Lc[:, h] = lim[:, h] + corr
-        misto[h] = np.where(ok.any(0), (w * np.nan_to_num(Lc[:, h])).sum(0), np.nan)
-        prec_m[h] = np.where(ok.any(0), (w * prec[:, h]).sum(0), np.nan)
-        dev = np.where(ok, Lc[:, h] - np.nan_to_num(misto[h])[None, :], 0)
-        spread[h] = np.where(ok.sum(0) > 1, np.sqrt((w * dev ** 2).sum(0)), np.nan)
-        migliore[h] = np.where(ok.any(0), np.argmax(np.where(ok, w_loc, -1), axis=0), 255)
-        pesi_ora[:, h] = w
-    # il limite misurato dalle stazioni sposta la miscela nelle ore passate; lo spostamento dell'ultima ora
-    # misurata prosegue nelle ore successive e si spegne in circa 6 ore
-    spost = np.zeros((nore, N_), np.float32)
-    ultimo = None
-    for k, t in enumerate(oss["ore"]):
-        qk = oss["q"][k]
-        if not (qk > 0).any():
-            continue
-        h = ore.index(t)
-        liscio = _liscia(misto[h].reshape(ny, nx), 6).ravel()
-        off = np.where(qk > 0, np.clip(oss["L"][k] - liscio, -400, 400), 0.0)
-        spost[h] = qk * off
-        ultimo = (t, spost[h].copy())
-    if ultimo is not None and (t0 - ultimo[0]).total_seconds() <= 3 * 3600:
-        for h, t in enumerate(ore):
-            if t > ultimo[0]:
-                spost[h] = ultimo[1] * np.exp(-(t - ultimo[0]).total_seconds() / 3600 / TAU_CORREZIONE)
-    misto = np.where(np.isfinite(misto), misto + spost, misto)
-    if np.abs(spost).max() > 0:
-        k0_ = ore.index(t0)
-        print(f"  limite spostato verso quello misurato dalle stazioni: adesso in media {np.mean(spost[k0_][spost[k0_] != 0]) if (spost[k0_] != 0).any() else 0:+.0f} m"
-              f" dove precipita (al massimo {np.abs(spost).max():.0f} m)")
-    # affidabilita': errore recente sulle stazioni (meta' dell'errore a 2 m, in metri) + disaccordo dei modelli;
-    # dove il limite e' appena stato misurato dalle stazioni l'errore pesa meno
+    # 5. miscela dei modelli
+    print("\n5) Miscela dei modelli")
+    misto, prec_m, spread, pesi_c, Lc = miscela(stato, ids, per_modello, ore, t0)
+    pesi = pesi_c.mean(2)
+    for r in tabella:
+        k = ids.index(r["id"])
+        r["peso"] = round(100 * float(pesi[k][[h for h, t in enumerate(ore) if t >= t0]].mean()))
+        r["rmse_lim"], r["bias_lim"], r["prove"] = errore_imparato(stato, r["id"])
+        print(f"  {r['nome']:13s} {r['corsa']:16s} peso {r['peso']:>3d}%   limite: errore tipico "
+              + (f"± {r['rmse_lim']} m, medio {r['bias_lim']:+d} m" if r["rmse_lim"] else "non ancora misurato")
+              + (f"   temperatura ultime ore: {r['bias']:+.1f} °C, tipico {r['rmse']:.1f}" if r["bias"] is not None else ""))
+    prec_o, n_pluv = precipitazione_osservata(prec_m, ore, t0, stazioni, A, ore_oss, xy_c, xy_s)
+    if n_pluv:
+        k_ = [h for h, t in enumerate(ore) if t <= t0]
+        print(f"  precipitazione delle ore passate corretta con {n_pluv} pluviometri: media "
+              f"{np.nan_to_num(prec_m)[k_].mean():.2f} -> {prec_o[k_].mean():.2f} mm/h")
+    prec_f = np.where(np.isfinite(prec_m), prec_o, np.nan).astype(np.float32)
+
+    # 6. profilo dei modelli, aria di valle, correzione con le stazioni
+    print("\n6) Profilo del bulbo umido: modelli + valli + stazioni")
+    T_b, TW_b, con_profilo = profili_modelli(ter, ore, ids, per_modello, pesi, misto)
+    print("  profilo verticale da: " + (", ".join(m["nome"] for m in modelli if m["id"] in con_profilo) or "nessun modello (gradiente standard)"))
+    P6 = somma_mobile(prec_o, 6)
+    C = fusione_calcolata(ter, misto, prec_o)
+    V_c = AN.valle_celle(ter, QUOTE_IPSO)                          # [quota, cella]
+    rel = np.array([(t - t0).total_seconds() / 3600 for t in ore])
+    P_h = np.maximum(0.3, somma_mobile(prec_o, 3) / 3).astype(np.float32)
+    P_h = np.stack([_liscia(p.reshape(ny, nx), 1.5).ravel() for p in P_h])
+
+    def base_in(cella, z, quando):
+        """Bulbo umido dei modelli nella cella, alla quota e all'ora indicate (interpolato tra le ore)."""
+        x = np.clip(np.interp(quando, rel, np.arange(nore)), 0, nore - 1.001)
+        h0 = x.astype(int); f = x - h0
+        kq = np.clip((z - AN.QUOTE[0]) / 100.0, 0, AN.QUOTE.size - 1.001); q0 = kq.astype(int); fq = kq - q0
+        a = TW_b[h0, q0, cella] * (1 - fq) + TW_b[h0, q0 + 1, cella] * fq
+        b = TW_b[h0 + 1, q0, cella] * (1 - fq) + TW_b[h0 + 1, q0 + 1, cella] * fq
+        return a * (1 - f) + b * f
+
+    def cause_in(cella, v, quando):
+        h_ = np.clip(np.round(np.interp(quando, rel, np.arange(nore))), 0, nore - 1).astype(int)
+        return IM.cause(v, P6[h_, cella], C[h_, cella])
+
+    jj, oo, tw_o, ee = letture(t0, stazioni, A, ultima, ore_oss, prec_o, ore, cella_s)
+    y_grezzo = tw_o - base_in(cella_s[jj], z_s[jj], oo) if jj.size else np.zeros(0)
+    fuori = np.abs(y_grezzo) > 9
+    jj, oo, tw_o, ee, y_grezzo = (x[~fuori] for x in (jj, oo, tw_o, ee, y_grezzo))
+    X = cause_in(cella_s[jj], v_s[jj], oo) if jj.size else np.zeros((0, 4))
+    # 6a. impara quanto si raffreddano le valli, dalle letture nuove fatte mentre precipita
+    limite_letto = IM._t(stato["ultima_lettura"]) if stato["ultima_lettura"] else t0 - timedelta(hours=7)
+    nuove = (oo > (limite_letto - t0).total_seconds() / 3600 + 0.05) & (ee < 0.15)
+    if nuove.sum() >= 40 and IM.impara_valle(stato, X[nuove], y_grezzo[nuove], IM.zona(lat_s[jj[nuove]], lon_s[jj[nuove]]), oo[nuove]):
+        stato["ultima_lettura"] = t0.strftime("%Y-%m-%dT%H:%MZ")
+        IM.segna_evento(stato, t0, 0)
+    coef, sd = IM.coefficienti_valle(stato)
+    # 6b. correzione con tutte le stazioni, nello spazio e nel tempo
+    s_fondo = ter["fondo"][iy_s, ix_s].astype(float)
+    an = AN.Analisi(xy_s, z_s, s_fondo, v_s, jj, oo, y_grezzo - X @ coef, ee)
+    # 6c. segnalazioni e sensori di neve: se il profilo dice un'altra cosa, si corregge anche con quelle
+    fasi = [f for f in leggi_segnalazioni(t0, stazioni) + (neve_dai_sensori(t0, stazioni, A, ore_oss) if ns else []) if -6.5 <= f["ore"] <= 1.0]
+    soglia = IM.soglia_fase(stato)
+    controllo = stato["fase"].setdefault("controllo", {"giuste": 0, "tutte": 0})
+    viste = set(stato["fase"].get("viste", []))
+    usate_fasi = []
+    if fasi:
+        fla, flo, fq = (np.array([f[k] for f in fasi], float) for k in ("lat", "lon", "quota"))
+        fo = np.array([f["ore"] for f in fasi], float)
+        fy = np.clip(np.round((g["lat_n"] - fla) / g["dlat"]), 0, ny - 1).astype(int)
+        fx = np.clip(np.round((flo - g["lon0"]) / g["dlon"]), 0, nx - 1).astype(int)
+        fc, fv, ff = fy * nx + fx, AN.valle(ter, fy, fx, fq, QUOTE_IPSO), ter["fondo"][fy, fx].astype(float)
+        base_f = base_in(fc, fq, fo) + cause_in(fc, fv, fo) @ coef
+        tw_a = base_f + an.punti(km(fla, flo), fq, ff, fv, fo)
+        y_f, e_f, sel = [], [], []
+        for k, f in enumerate(fasi):
+            nuova = f["chiave"] not in viste
+            if nuova:
+                IM.aggiungi_fase(stato, f.get("tw", tw_a[k]), f["fase"], 0.3)      # una segnalazione da sola sposta pochissimo la soglia
+                viste.add(f["chiave"])
+                if f["fase"] != 0.5 and f["peso"] == 1.0:
+                    controllo["tutte"] += 1
+                    controllo["giuste"] += int((tw_a[k] < soglia) == (f["fase"] == 1))
+            voluto = {1: min(tw_a[k], soglia - 0.3), 0: max(tw_a[k], soglia + 0.3), 0.5: soglia}[f["fase"]]
+            if abs(voluto - tw_a[k]) > 0.05:
+                y_f.append(voluto - base_f[k]); e_f.append(0.25 if f["peso"] == 1.0 else 0.45); sel.append(k)
+        if sel:
+            n0 = ns
+            an = AN.Analisi(np.vstack([xy_s, km(fla[sel], flo[sel])]), np.concatenate([z_s, fq[sel]]), np.concatenate([s_fondo, ff[sel]]),
+                            np.concatenate([v_s, fv[sel]]), np.concatenate([jj, n0 + np.arange(len(sel))]), np.concatenate([oo, fo[sel]]),
+                            np.concatenate([y_grezzo - X @ coef, y_f]), np.concatenate([ee, e_f]))
+        usate_fasi = [fasi[k] for k in sel]
+        print(f"  {len(fasi)} osservazioni di fase (segnalazioni e altezza neve), {len(sel)} hanno corretto il profilo")
+    stato["fase"]["viste"] = sorted(viste)[-600:]
+    soglia = IM.soglia_fase(stato)
+    if not an.vuota:
+        print(f"  {an.y.size} letture di {an.st.size} stazioni; {len(an.scartate)} scartate perché incompatibili con le altre; "
+              f"scarto tipico dai modelli {np.sqrt(np.mean(y_grezzo ** 2)):.1f} °C, dopo la correzione (stazione nascosta) {np.sqrt(np.mean(an.loo_res ** 2)):.1f} °C")
+    print(IM.racconto(stato))
+
+    # 6d. campi finali
+    z_lim = np.nan_to_num(misto, nan=1500.0)
+    sotto = np.clip((z_lim[:, None, :] + 150.0 - AN.QUOTE[None, :, None]) / 300.0, 0, 1).astype(np.float32)   # la fusione agisce sotto il limite
+    e1, e5 = (1 - np.exp(-P6)).astype(np.float32), (1 - np.exp(-P6 / 5.0)).astype(np.float32)
+    M = (float(coef[0]) + V_c[None] * (float(coef[1]) * e1 + float(coef[2]) * e5)[:, None, :]
+         + float(coef[3]) * V_c[None] * C[:, None, :] * sotto).astype(np.float32)
+    inc = an.campo(xy_c, fondo_c, V_c, rel)
+    fid = np.array([1.0 if r <= 0 else float(np.interp(r, [(a + b) / 2 for a, b in IM.FASCE], [IM.fiducia(stato, (a + b) // 2) for a, b in IM.FASCE])) for r in rel])
+    fid_ = fid[:, None, None].astype(np.float32)
+    TW_f = TW_b + fid_ * (M + inc)
+    T_f = np.maximum(T_b + fid_ * (M + inc), TW_f)
+    L_b, _, _ = quote_dal_profilo(TW_b, P_h, soglia)
+    L_v, _, _ = quote_dal_profilo(TW_b + fid_ * M, P_h, soglia)
+    L_f, f_su, f_giu = quote_dal_profilo(TW_f, P_h, soglia)
+    manca = ~np.isfinite(misto)
+    for x in (L_b, L_v, L_f):
+        x[manca] = np.nan
+    incertezza, sig_t = margine(an, stato, ore, t0, ter, xy_c, np.nan_to_num(L_f, nan=1500.0), TW_f, spread)
+    incertezza[manca] = np.nan
     k0 = ore.index(t0)
-    sigma_staz = FORZA_CORREZIONE * np.sqrt((pesi_ora[:, k0] * mse_tutti).sum(0)) / GAMMA_TW
-    q_recente = np.zeros(N_)
-    if ultimo is not None:
-        q_recente = oss["q"][oss["ore"].index(ultimo[0])]
-    incertezza = np.full((nore, N_), np.nan, np.float32)
-    for h, t in enumerate(ore):
-        tau = max(0.0, (t - t0).total_seconds() / 3600)
-        sst = sigma_staz * (1 - 0.5 * q_recente * np.exp(-tau / TAU_CORREZIONE))
-        incertezza[h] = np.where(np.isfinite(misto[h]), np.sqrt(sst ** 2 + np.nan_to_num(spread[h]) ** 2), np.nan)
-    misto, prec_m, spread, incertezza = (x.reshape(nore, ny, nx) for x in (misto, prec_m, spread, incertezza))
-    migliore = migliore.reshape(nore, ny, nx)
-    pesi_ora = pesi_ora.reshape(nmod, nore, ny, nx)
-    w_skill = w_loc
-    futuro = [h for h, t in enumerate(ore) if t >= t0]
-    for r in tabella:
-        r["peso"] = round(100 * float(pesi_ora[ids.index(r["id"])][futuro].mean()))
-    medi_ora = pesi_ora.reshape(nmod, nore, -1).mean(axis=2)
-    base = {"modo": "miscela", "id": None, "nome": None, "fine": None, "dopo": None, "sul_limite": sul_limite,
-            "pesi_ora": [{modelli[i]["nome"]: round(100 * float(medi_ora[i, h])) for i in np.argsort(-medi_ora[:, h])
-                          if medi_ora[i, h] >= 0.005} for h in range(nore)]}
-    print("  pesi da: errore delle ultime ore zona per zona + errore degli ultimi giorni"
-          + (" (temperatura e limite misurato)" if sul_limite else " (temperatura; il limite misurato entrera' con piu' confronti)"))
-    print(f"  {'modello':13s} {'corsa':16s} {'T: medio':>9s} {'tipico':>7s} {'giorni':>7s} {'limite: medio':>14s} {'tipico':>7s} {'peso':>5s}")
-    for r in tabella:
-        b_ = "-" if r["bias"] is None else f"{r['bias']:+.1f}"
-        e_ = "-" if r["rmse"] is None else f"{r['rmse']:.1f}"
-        g_ = "-" if r["rmse_mem"] is None else f"{r['rmse_mem']:.1f}"
-        bl = "-" if r["bias_lim"] is None else f"{r['bias_lim']:+d} m"
-        el = "-" if r["rmse_lim"] is None else f"{r['rmse_lim']} m"
-        print(f"  {r['nome']:13s} {r['corsa']:16s} {b_:>9s} {e_:>7s} {g_:>7s} {bl:>14s} {el:>7s} {r['peso']:>4d}%")
+    bag = np.nan_to_num(prec_f) >= 0.3
+    omo, ritocco = np.maximum(L_b - L_v, 0), L_f - np.where(L_b > L_v, L_v, L_b)
+    if bag.any():
+        print(f"  dove precipita: valli più fredde, limite abbassato in mediana di {np.nanmedian(omo[bag]):.0f} m (95%: {np.nanpercentile(omo[bag], 95):.0f} m); "
+              f"stazioni {np.nanmedian(ritocco[bag]):+.0f} m in mediana")
+        print(f"  fascia mista: da {np.median(f_giu[bag]):.0f} m sotto a {np.median(f_su[bag]):.0f} m sopra il limite")
     cl = lambda x: "alta" if x <= AFFIDABILITA[0] else ("media" if x <= AFFIDABILITA[1] else "bassa")
-    for etich, hh in (("adesso", k0), ("+12 h", min(k0 + 12, nore - 1)), (f"+{nore - 1 - k0} h", nore - 1)):
-        v = float(np.nanmedian(incertezza[hh]))
-        print(f"  affidabilità {etich:7s}: ± {v:.0f} m in media ({cl(v)})")
+    for etich, hh in (("adesso", k0), ("+12 h", k0 + 12), (f"+{nore - 1 - k0} h", nore - 1)):
+        v = incertezza[hh][np.isfinite(incertezza[hh])]
+        if v.size:
+            print(f"  affidabilità {etich:7s}: ± {np.median(v):.0f} m in mediana ({cl(np.median(v))})")
 
-    # 6. omotermia, tarata con le stazioni di fondovalle, e limite finale
-    print("\n6) Omotermia nelle valli")
-    coeff, info_omo = taratura_omotermia(ter, ore, t0, misto, prec_m, stazioni, libera, tpi, A, ore_oss, xy_c, residuo)
-    omo = omotermia(ter, misto, prec_m, coeff)
-    misto_senza_omo = misto
-    misto = np.where(np.isfinite(misto), misto - np.nan_to_num(omo), np.nan).astype(np.float32)
-    if ter is not None:
-        if info_omo["moltiplicatore"] is None:
-            print(f"  nessuna stazione di fondovalle sotto precipitazione nelle ultime ore: coefficiente {COEFF_OMOTERMIA}")
-        else:
-            print(f"  {info_omo['confronti']} confronti con {len(info_omo['stazioni'])} stazioni di fondovalle sotto precipitazione:"
-                  f" effetto osservato = {info_omo['moltiplicatore']:.1f} volte quello calcolato")
-        bag = np.nan_to_num(prec_m) >= 0.5
-        if bag.any() and np.nanmax(omo) > 0:
-            print(f"  abbassamento dove precipita: mediana {np.nanmedian(omo[bag]):.0f} m, 95% dei punti entro "
-                  f"{np.nanpercentile(omo[bag], 95):.0f} m, massimo {np.nanmax(omo):.0f} m (tetto {OMO_MAX:.0f} m)")
-    omo_staz = set(int(j) for j in info_omo["stazioni"])
-    # 7. vento: stau, sottovento, riparo
+    # 7. archivio della previsione, da verificare nelle prossime ore
+    if ns:
+        in_staz = lambda F: np.stack([AN.leggi_profilo(F[h][:, cella_s], z_s) for h in range(nore)])
+        s_b, s_mi, s_f = in_staz(TW_b), in_staz(M + inc), None
+        s_f = s_b + fid[:, None] * s_mi
+        IM.archivia(t0, stazioni, ids, ore, {
+            "tw_mod": s_b[:, None, :] + GAMMA_TW * (np.stack([per_modello[i]["campi"]["lim"].reshape(nore, -1)[:, cella_s] for i in ids], 1) - misto[:, None, cella_s]),
+            "tw_base": np.where(manca[:, cella_s], np.nan, s_b), "tw_piena": s_b + s_mi, "tw_fin": s_f, "l_fin": L_f[:, cella_s],
+            "sig": sig_t[:, cella_s], "prec": prec_f[:, cella_s]})
+    if not ripasso and stato["nato"] is None:
+        stato["nato"] = t0.strftime("%Y-%m-%dT%H:%MZ")            # da qui in poi si impara dal vivo
+    IM.salva(D.CARTELLA_STAZIONI, stato)
+    uscita = {"ore": ore, "t0": t0, "misto": L_f.reshape(nore, ny, nx), "senza_correzioni": L_b.reshape(nore, ny, nx), "omo": omo.reshape(nore, ny, nx),
+              "ritocco": ritocco.reshape(nore, ny, nx), "prec": prec_f.reshape(nore, ny, nx), "incertezza": incertezza.reshape(nore, ny, nx),
+              "tabella": tabella, "stazioni": stazioni, "libera": libera, "stato": stato, "analisi": an, "TW": TW_f, "TW_b": TW_b}
+    if ripasso:
+        print(f"\nRipasso di {ora_testo(t0)} finito in {time.time() - t_inizio:.0f} s")
+        return uscita
+
+    # 8. vento: stau, sottovento, riparo
     print("\n7) Vento: stau, sottovento e riparo")
-    vento = effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m, stazioni, A, ore_oss, ore_ver)
+    L3, P3, O3, S3_, U3, R3 = (x.reshape(nore, ny, nx).astype(np.float32) for x in (L_f, prec_f, omo, spread, incertezza, ritocco))
+    vento = effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m.reshape(nore, ny, nx), stazioni, A, ore_oss, ore_ver)
     if vento is not None:
-        fp_all = np.concatenate([f.ravel() for f in vento["fp"]])
-        print(f"  precipitazione corretta dal vento: dal {100 * (np.percentile(fp_all, 5) - 1):+.0f}% al {100 * (np.percentile(fp_all, 95) - 1):+.0f}% (5-95% dei punti)")
         vv = vento["verifica"]
         if vv["n"]:
-            print(f"  pluviometri, {vv['n']} confronti orari: osservati {vv['oss']:.0f} mm, modelli {vv['base']:.0f} mm, "
-                  f"con il vento {vv['corr']:.0f} mm; errore medio {vv['mae_base'] / vv['n']:.2f} -> {vv['mae_corr'] / vv['n']:.2f} mm/h")
             salva_verifica_pluviometri(vv, t0)
-        else:
-            print("  pluviometri: nessuna ora con precipitazione da confrontare")
+            print(f"  pluviometri, {vv['n']} confronti: osservati {vv['oss']:.0f} mm, modelli {vv['base']:.0f} mm; errore "
+                  f"{vv['mae_base'] / vv['n']:.2f} mm/h senza vento, {vv['mae_corr'] / vv['n']:.2f} con il vento")
+        fv, prove = IM.forza_vento(D.CARTELLA_STAZIONI)
+        vento["fp"] = [1 + fv * (f - 1) for f in vento["fp"]]
+        print(f"  correzione della precipitazione applicata al {100 * fv:.0f}%"
+              + (" (finora non ha migliorato il confronto con i pluviometri)" if fv < 0.05 else ""))
 
-    # 8. profilo verticale: lame calde, colonna a 0 °C, gelicidio
-    print("\n8) Profilo verticale: lame calde e gelicidio")
-    fen = fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill, prec_m, stazioni, A, ore_oss, tpi)
-    if fen is None:
-        print("  nessun modello con il profilo verticale disponibile")
-    else:
-        fi = fen["info"]
-        if fi["stazioni"]:
-            print(f"  profilo corretto con {fi['stazioni']} stazioni: celle con lama calda sopra uno strato freddo adesso "
-                  f"{fi['lame_modelli']} secondo i modelli, {fi['lame_corrette']} dopo la correzione")
+    # 9. lame calde e gelicidio dallo stesso profilo
+    fen = fenomeni(ore, t0, ter, T_f, TW_f, P3, con_profilo) if con_profilo else None
+    if fen is not None:
         futuro = [h for h, t in enumerate(ore) if t >= t0]
-        for k_, nome in ((3, "gelicidio"), (4, "gelicidio e granuli"), (5, "granuli di ghiaccio"), (2, "neve parzialmente fusa"),
-                         (1, "colonna vicina a 0 °C")):
+        for k_, nome in ((3, "gelicidio"), (4, "gelicidio e granuli"), (5, "granuli di ghiaccio"), (2, "neve parzialmente fusa"), (1, "colonna vicina a 0 °C")):
             n_ = int((fen["cat"][futuro] == k_).any(axis=0).sum())
             if n_:
                 print(f"  {nome}: possibile in {n_} celle (circa {n_ * 5} km²) nelle prossime ore")
-        if not (fen["cat"][futuro] > 0).any():
-            print("  nessun segnale nelle prossime ore")
 
-    # fascia mista attorno al limite: dallo spessore del profilo corretto; l'omotermia la allunga verso il basso
-    # (sotto il limite abbassato l'aria resta vicina a 0 °C fino al fondovalle)
-    su_def, giu_def = (TW_NEVE - TW_SOLO_NEVE) / GAMMA_TW, (TW_PIOGGIA - TW_NEVE) / GAMMA_TW
-    f_su = np.full(misto.shape, su_def, np.float32)
-    f_giu = np.full(misto.shape, giu_def, np.float32)
-    if fen is not None:
-        f_su = np.where(np.isfinite(fen["fascia_su"]), fen["fascia_su"], f_su)
-        f_giu = np.where(np.isfinite(fen["fascia_giu"]), fen["fascia_giu"], f_giu)
-    f_giu = f_giu + 0.5 * np.nan_to_num(omo)
-    fascia = {"su": np.clip(f_su, FASCIA_MIN, FASCIA_MAX).astype(np.float32),
-              "giu": np.clip(f_giu, FASCIA_MIN, FASCIA_MAX).astype(np.float32)}
-    bag = np.nan_to_num(prec_m) >= 0.3
-    if bag.any():
-        print(f"  fascia mista dove precipita: tipicamente da {np.median(fascia['giu'][bag]):.0f} m sotto a "
-              f"{np.median(fascia['su'][bag]):.0f} m sopra il limite (più larga con la colonna vicina a 0 °C)")
-
-    # gradiente locale del bulbo umido attorno al limite, dallo spessore della fascia mista: piccolo con la
-    # colonna vicina a 0 °C (li' il bulbo umido cambia poco con la quota)
-    gam_locale = np.clip((TW_PIOGGIA - TW_SOLO_NEVE) / (fascia["su"] + fascia["giu"]), GAMMA_MIN, GAMMA_TW)
-    # ritocco finale con tutte le stazioni (anche di fondovalle) mentre precipita
-    ritocco, fid_rit, n_rit = ritocco_stazioni(misto, prec_m, ore, t0, stazioni, A, ore_oss, xy_c, LAT.shape, gam_locale)
-    misto = np.where(np.isfinite(misto), misto + ritocco, np.nan).astype(np.float32)
-    incertezza = np.where(np.isfinite(incertezza), incertezza * np.sqrt(1 - 0.5 * fid_rit), np.nan).astype(np.float32)
-    if np.abs(ritocco).max() >= 1:
-        k0_ = ore.index(t0)
-        mosse = np.abs(ritocco[k0_]) >= 20
-        print(f"  ritocco con tutte le stazioni dove precipita: {n_rit} stazioni adesso; "
-              + (f"limite spostato in {int(mosse.sum())} celle, in media {ritocco[k0_][mosse].mean():+.0f} m" if mosse.any() else "spostamenti sotto i 20 m"))
-
-
-    # 9. tabella delle localita'
-    righe = tabella_localita(ore, t0, misto, omo, prec_m, ter, vento, fen, incertezza, fascia)
-
-    # 10. esportazione
-    print("\n9) Mappa")
-    dati = esporta(ore, t0, modelli, per_modello, misto, omo, prec_m, spread, migliore, pesi_ora, stazioni, libera,
-                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz, vento, fen, base, incertezza, fascia, ritocco)
+    # 10. localita' ed esportazione
+    print("\n8) Mappa")
+    fascia = {"su": f_su.reshape(nore, ny, nx), "giu": f_giu.reshape(nore, ny, nx)}
+    righe = tabella_localita(ore, t0, L3, O3, P3, ter, vento, fen, U3, fascia)
+    mse = np.stack([per_modello[k]["mse"] if per_modello[k]["mse"] is not None else np.full(N_, np.nan) for k in ids])
+    ok = np.isfinite(np.stack([per_modello[k]["campi"]["lim"] for k in ids]).reshape(nmod, nore, N_))
+    pun = np.where(ok, np.nan_to_num(1 / np.maximum(mse, 0.05), nan=0.0)[:, None, :] + 1e-6, -1)
+    migliore = np.where(ok.any(0), pun.argmax(0), 255).astype(np.uint8).reshape(nore, ny, nx)
+    base = {"modo": "miscela", "id": None, "nome": None, "fine": None, "dopo": None, "sul_limite": True,
+            "pesi_ora": [{modelli[i]["nome"]: round(100 * float(pesi[i, h])) for i in np.argsort(-pesi[:, h]) if pesi[i, h] >= 0.005} for h in range(nore)]}
+    imparato = {"eventi": stato["eventi"], "ore_umide": stato["ore_umide"], "soglia": round(soglia, 2), "controllo": controllo,
+                "valle_6mm": round(float(IM.cause(0.9, 6.0, 1.5) @ coef), 1), "fiducia": [round(100 * IM.fiducia(stato, (a + b) // 2)) for a, b in IM.FASCE],
+                "fasce": IM.NOMI_FASCE, "registro": IM.riassunto_registro(D.CARTELLA_STAZIONI, t0),
+                "letture": int(an.y.size) if not an.vuota else 0, "stazioni": int(an.st.size) if not an.vuota else 0,
+                "segnalazioni": [{"luogo": f["luogo"], "lat": f["lat"], "lon": f["lon"], "fase": f["fase"], "ora": ora_testo(f["t"])} for f in usate_fasi if f["peso"] == 1.0]}
+    dati = esporta(ore, t0, modelli, per_modello, L3, O3, P3, S3_, migliore, pesi_c.reshape(nmod, nore, ny, nx), stazioni, libera,
+                   residuo, A, ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, (), vento, fen, base, U3, fascia, R3, imparato, v_s)
     html = scrivi_html(dati)
     print(f"  {html}  ({os.path.getsize(html) / 1e6:.1f} MB)   tempo totale {time.time() - t_inizio:.0f} s")
+    # quando sono previste le prossime precipitazioni: decide se aggiornare ogni ora
+    with open(os.path.join(D.CARTELLA_STAZIONI, "stato.json"), "w", encoding="utf-8") as f:
+        json.dump({"completo": t0.strftime("%Y-%m-%dT%H:%MZ"),
+                   "precipita": [t.strftime("%Y-%m-%dT%H:%MZ") for h, t in enumerate(ore) if (np.nan_to_num(prec_f[h]) >= 0.3).mean() >= 0.03]}, f)
     D.pulisci_cache()
     if apri:
         try:
@@ -1193,10 +1147,59 @@ def esegui(cartella=".", apri=True):
             webbrowser.open("file://" + os.path.abspath(html))
         except Exception:
             pass
-    return {"ore": ore, "t0": t0, "misto": misto, "misto_senza_omo": misto_senza_omo, "omo": omo, "info_omo": info_omo, "prec": prec_m, "spread": spread, "incertezza": incertezza, "fascia": fascia, "ritocco": ritocco, "base": base, "tabella": tabella,
-            "stazioni": stazioni, "libera": libera, "localita": righe, "html": html}
+    uscita.update({"localita": righe, "html": html, "base": base, "fascia": fascia})
+    return uscita
 
 
+def errore_imparato(stato, mid):
+    """Errore tipico e medio (m) di un modello sul limite a breve anticipo, e quante prove indipendenti ci sono."""
+    m = stato["modelli"]
+    if mid not in m["ids"]:
+        return None, None, 0
+    i = m["ids"].index(mid)
+    n = sum(m["n"][k][i][i] for k in (0, 1))
+    if n < 2:
+        return None, None, round(n, 1)
+    s, q = sum(m["s"][k][i] for k in (0, 1)) / n, sum(m["q"][k][i][i] for k in (0, 1)) / n
+    return round(float(np.sqrt(max(q, 0))) / GAMMA_TW), round(s / GAMMA_TW), round(n, 1)
+
+
+def osserva(cartella="."):
+    """Giro leggero, senza modelli: scarica le stazioni, verifica le previsioni archiviate e impara."""
+    os.chdir(cartella)
+    t0 = D.adesso_utc().replace(minute=0, second=0, microsecond=0)
+    print(f"Solo osservazioni, {ora_testo(t0)}")
+    ter = analisi_terreno(D.carica_dem())
+    ore_oss = [t0 - timedelta(hours=h) for h in range(ORE_OSSERVAZIONI - 1, -1, -1)]
+    stazioni, A, _, _ = D.tutte_le_stazioni(ore_oss)
+    A, _ = controllo_qualita(stazioni, A)
+    if ter is None or not stazioni:
+        return 0
+    g = D.GRIGLIA
+    iy = np.clip(np.round((g["lat_n"] - np.array([s["lat"] for s in stazioni])) / g["dlat"]), 0, g["ny"] - 1).astype(int)
+    ix = np.clip(np.round((np.array([s["lon"] for s in stazioni]) - g["lon0"]) / g["dlon"]), 0, g["nx"] - 1).astype(int)
+    v_s = AN.valle(ter, iy, ix, np.array([s["quota"] for s in stazioni], float), QUOTE_IPSO)
+    stato = IM.carica(D.CARTELLA_STAZIONI)
+    n = IM.verifica(stato, t0, stazioni, v_s, A, ore_oss, cartella_stazioni=D.CARTELLA_STAZIONI)
+    IM.salva(D.CARTELLA_STAZIONI, stato)
+    print(f"  {n} ore con precipitazione verificate\n" + IM.racconto(stato))
+    return n
+
+
+def fenomeni(ore, t0, ter, T, TW, prec, con_profilo):
+    """Lame calde, colonna vicina a 0 °C, gelicidio e granuli dal profilo finale: categoria per cella e ora."""
+    nore, ny, nx = prec.shape
+    fondo = ter["fondo"].ravel().astype(float)
+    cat = np.zeros((nore, ny, nx), np.uint8)
+    naso_t, naso_z, t_fondo = (np.full((nore, ny, nx), np.nan, np.float32) for _ in range(3))
+    for h in range(nore):
+        c_, nt, nz, tf, _ = PR.classifica(T[h], TW[h], fondo, prec[h].ravel())
+        cat[h], naso_t[h], naso_z[h], t_fondo[h] = (x.reshape(ny, nx) for x in (c_, nt, nz, tf))
+    return {"cat": cat, "naso_t": naso_t, "naso_z": naso_z, "t_fondo": t_fondo, "modelli": con_profilo, "info": {}}
+
+
+
+# ------------------------------------------------------------------ vento ed esportazione
 def effetti_vento(ter, ore, t0, LAT, LON, modelli, per_modello, prec_m, stazioni, A, ore_oss, ore_ver):
     """Venti miscelati alle varie quote, fattori di stau/sottovento e di riparo per blocchi di 6 ore,
     verifica con i pluviometri. Restituisce None senza terreno."""
@@ -1281,88 +1284,6 @@ def fattore_vento_punto(vento, lat, lon, nore):
     return np.array([f[vento["idx_blocco"][h]] for h in range(nore)])
 
 
-def fenomeni_profilo(ter, ore, t0, LAT, LON, modelli, per_modello, ids, w_skill, prec_m, stazioni, A, ore_oss, tpi):
-    """Lame calde, colonna vicina a 0 °C, gelicidio e granuli: categoria per cella e ora (vedi nni_profili)."""
-    con_profilo = [m["id"] for m in modelli if "hs" in per_modello[m["id"]]["campi"]]
-    if ter is None or not con_profilo:
-        return None
-    nore, (ny, nx) = len(ore), LAT.shape
-    fondo = ter["fondo"].ravel().astype(float)
-    xy_c = km(LAT.ravel(), LON.ravel())
-    lat_s = np.array([s_["lat"] for s_ in stazioni]); lon_s = np.array([s_["lon"] for s_ in stazioni])
-    xy_s = km(lat_s, lon_s) if len(stazioni) else np.zeros((0, 2))
-    g = D.GRIGLIA
-    cella_s = (np.clip(np.round((g["lat_n"] - lat_s) / g["dlat"]), 0, ny - 1).astype(int) * nx +
-               np.clip(np.round((lon_s - g["lon0"]) / g["dlon"]), 0, nx - 1).astype(int)) if len(stazioni) else np.zeros(0, int)
-
-    z_staz = np.array([s_["quota"] for s_ in stazioni], float)
-
-    def alla_quota(prof, z):
-        col = prof[:, cella_s]
-        return np.array([np.interp(z[j], PR.QUOTE, np.nan_to_num(col[:, j], nan=0)) if np.isfinite(col[:, j]).any() else np.nan
-                         for j in range(len(z))])
-
-    cat = np.zeros((nore, ny, nx), np.uint8)
-    naso_t = np.full((nore, ny, nx), np.nan, np.float32)
-    naso_z = np.full((nore, ny, nx), np.nan, np.float32)
-    t_fondo = np.full((nore, ny, nx), np.nan, np.float32)
-    fascia_su = np.full((nore, ny, nx), np.nan, np.float32)
-    fascia_giu = np.full((nore, ny, nx), np.nan, np.float32)
-    corr0 = corr0_w = None
-    info = {"stazioni": 0, "lame_modelli": 0, "lame_corrette": 0}
-    k_t0 = ore.index(t0)
-    pos = [ids.index(i) for i in con_profilo]
-    for h, t in enumerate(ore):
-        profili, profili_w, pesi = [], [], []
-        for i, mid in zip(pos, con_profilo):
-            c = per_modello[mid]["campi"]
-            liv = [p for p in LIVELLI_PROFILO if f"pt_{p}" in c and np.isfinite(c[f"pt_{p}"][h]).any()]
-            if not liv or not np.isfinite(c["t2"][h]).any():
-                continue
-            zs = np.nan_to_num(c["hs"].ravel())
-            profili.append(PR.profilo_su_quote([c[f"pt_{p}"][h].ravel() for p in liv], [c[f"pz_{p}"][h].ravel() for p in liv],
-                                               c["t2"][h].ravel(), zs))
-            profili_w.append(PR.profilo_su_quote([c[f"pw_{p}"][h].ravel() for p in liv], [c[f"pz_{p}"][h].ravel() for p in liv],
-                                                 c["tw2"][h].ravel(), zs))
-            pesi.append(w_skill[i])
-        if not profili:
-            continue
-        W = np.array(pesi)[:, None, :] * np.stack([np.isfinite(x) for x in profili])
-        sw = W.sum(0)
-        T = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili))).sum(0) / np.maximum(sw, 1e-9), np.nan)
-        TW = np.where(sw > 0, (W * np.nan_to_num(np.stack(profili_w))).sum(0) / np.maximum(sw, 1e-9), np.nan)
-        # correzione con le stazioni (tutte le quote): misurata nelle ore passate, poi si attenua
-        if h == k_t0:
-            _, nt0, _, _, _ = PR.classifica(T, TW, fondo, np.full(fondo.size, 9.0))
-            info["lame_modelli"] = int(np.isfinite(nt0).sum())
-        if t <= t0 and t in ore_oss and len(stazioni):
-            k_ = ore_oss.index(t)
-            ct, n_ = PR.correzione_stazioni(T, A["T"][k_], z_staz, alla_quota, xy_c, xy_s)
-            tw_oss = np.where(np.isfinite(A["TW"][k_]), A["TW"][k_], np.nan)
-            cw, _ = PR.correzione_stazioni(TW, tw_oss, z_staz, alla_quota, xy_c, xy_s)
-            cw = np.where(np.abs(cw) > 0, cw, ct)
-            if h == k_t0:
-                corr0, corr0_w, info["stazioni"] = ct, cw, n_
-        elif corr0 is not None:
-            dec = np.exp(-max(0.0, (t - t0).total_seconds() / 3600) / PR.TAU_CORR)
-            ct, cw = corr0 * dec, corr0_w * dec
-        else:
-            ct = cw = 0.0
-        T = T + ct
-        TW = TW + cw
-        if h == k_t0:
-            _, nt1, _, _, _ = PR.classifica(T, TW, fondo, np.full(fondo.size, 9.0))
-            info["lame_corrette"] = int(np.isfinite(nt1).sum())
-        # fascia mista: tra bulbo umido +2 °C (solo pioggia) e +0,5 °C (solo neve) attorno a +1,3 °C
-        z20, z13, z05 = (PR.quota_soglia(TW, sg) for sg in (TW_PIOGGIA, TW_NEVE, TW_SOLO_NEVE))
-        fascia_su[h] = (z05 - z13).reshape(ny, nx)
-        fascia_giu[h] = (z13 - z20).reshape(ny, nx)
-        c_, nt, nz, tf, _ = PR.classifica(T, TW, fondo, prec_m[h].ravel())
-        cat[h], naso_t[h], naso_z[h], t_fondo[h] = c_.reshape(ny, nx), nt.reshape(ny, nx), nz.reshape(ny, nx), tf.reshape(ny, nx)
-    return {"cat": cat, "naso_t": naso_t, "naso_z": naso_z, "t_fondo": t_fondo, "modelli": con_profilo, "info": info,
-            "fascia_su": fascia_su, "fascia_giu": fascia_giu}
-
-
 def salva_verifica_pluviometri(ver, t0):
     """Una riga per esecuzione in stazioni/verifica_pluviometri.csv: servira' a tarare A_BASSI."""
     nome = os.path.join(D.CARTELLA_STAZIONI, "verifica_pluviometri.csv")
@@ -1403,7 +1324,7 @@ def tabella_localita(ore, t0, misto, omo, prec, ter, vento=None, fen=None, incer
 
 
 def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, pesi_ora, stazioni, libera, residuo, A,
-            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None, base=None, incertezza=None, fascia=None, ritocco=None):
+            ore_oss, ore_ver, mod_in_staz, tabella, ter, righe, omo_staz=(), vento=None, fen=None, base=None, incertezza=None, fascia=None, ritocco=None, imparato=None, v_s=None):
     g = D.GRIGLIA
     campi_lim = {"misto": b64(codifica(misto, 20))}
     for m in modelli:
@@ -1429,7 +1350,7 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
             kk = ore_ver.index(ore[h]) if ore[h] in ore_ver else None
             oss["mod"][m["id"]].append(lista(serie[kk]) if kk is not None else [None] * len(stazioni))
     dati = {
-        "versione": 1, "creato": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+        "versione": 2, "creato": D.adesso_utc().strftime("%Y-%m-%dT%H:%MZ"),
         "riferimento": t0.strftime("%Y-%m-%dT%H:%MZ"), "riferimento_testo": ora_testo(t0),
         "griglia": {k: g[k] for k in ("lon0", "lat_n", "dlon", "dlat", "nx", "ny")},
         "ore": [{"utc": t.strftime("%Y-%m-%dT%H:%MZ"), "testo": ora_testo(t),
@@ -1451,18 +1372,17 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
         "dem": dem_per_mappa(ter),
         "stazioni": [{"rete": s_["rete"], "codice": s_["codice"], "nome": s_["nome"], "lat": round(s_["lat"], 5),
                       "lon": round(s_["lon"], 5), "quota": int(round(s_["quota"])), "libera": bool(libera[j]),
-                      "fondovalle": j in omo_staz,
+                      "fondovalle": bool(v_s is not None and v_s[j] > 0.6),
                       "residuo": None if not np.isfinite(residuo[j]) else round(float(residuo[j]), 2)}
                      for j, s_ in enumerate(stazioni)],
         "oss": oss,
         "verifica": {"modelli": {r["id"]: r for r in tabella}, "ore": len(ore_ver),
-                     "nota": (f"Temperatura a 2 m contro {int(libera.sum())} stazioni di libera atmosfera nelle ultime "
-                              f"{len(ore_ver)} ore (il RUC con previsioni fatte 3 ore prima); «giorni» = errore tipico degli "
-                              f"ultimi giorni. Limite = confronto con il limite misurato dalle stazioni mentre precipitava. "
-                              f"Peso = quanto conta nella mappa, in media nelle prossime ore: pesa di più chi sbaglia meno, "
-                              f"zona per zona; il RUC ha un vantaggio nelle prime ore."),
+                     "nota": (f"Temperatura: ultime {len(ore_ver)} ore contro {int(libera.sum())} stazioni di libera atmosfera. Limite: "
+                              f"errore tipico (e medio) misurato nelle previsioni passate, sotto precipitazione. Il peso nasce "
+                              f"da questi errori e da quanto i modelli sbagliano insieme."),
                      "sul_limite": bool(base.get("sul_limite")) if base else False},
-        "sottotitolo": f"Veneto e Trentino-Alto Adige · elaborato {ora_testo(datetime.now(timezone.utc))}",
+        "imparato": imparato,
+        "sottotitolo": f"Veneto e Trentino-Alto Adige · elaborato {ora_testo(D.adesso_utc())}",
         "crediti": "Modelli: DWD (ICON-D2, ICON-D2-RUC), MeteoSvizzera (ICON-CH1), ItaliaMeteo-ARPAE (ICON-2I), "
                    "Météo-France (AROME), GeoSphere Austria (C-LAEF), via Open-Meteo dove indicato. Stazioni: Meteotrentino, "
                    "Provincia di Bolzano (CC0), ARPAV (CC BY 4.0), rete Meteo4 (meteo4.com). Terreno: Copernicus DEM, tasselli Terrarium (AWS). "
@@ -1475,8 +1395,7 @@ def esporta(ore, t0, modelli, per_modello, misto, omo, prec, spread, migliore, p
         "fen": esporta_fenomeni(fen),
         "oro": esporta_oro(vento),
         "vento": esporta_venti(vento, len(ore)),
-        "parametri": {"neve": NEVE, "tw_neve": TW_NEVE, "tau_pesi": TAU_PESI, "coeff_omotermia": COEFF_OMOTERMIA, "raggio_pesi_km": RAGGIO_PESI_KM,
-                      "vantaggio_ruc": VANTAGGIO_RUC, "forza_correzione": FORZA_CORREZIONE, "correzione_max": CORREZIONE_MAX, "tau_correzione": TAU_CORREZIONE},
+        "parametri": {"neve": NEVE, "tw_neve": TW_NEVE},
     }
     os.makedirs(CARTELLA_USCITE, exist_ok=True)
     with open(os.path.join(CARTELLA_USCITE, "neve_dati.json"), "w", encoding="utf-8") as f:

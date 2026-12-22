@@ -98,13 +98,13 @@
       <label><input type="checkbox" id="chk-aff"> affidabilità del limite</label>
       <div id="leg-aff" style="display:none">
         <div class="modelli-col"><span class="q" style="background:#f2c94c"></span><span>media (± 120–250 m)</span><span class="q" style="background:#d9480f"></span><span>bassa (oltre ± 250 m)</span></div>
-        <div class="nota" id="nota-aff">Senza colore: affidabilità alta (entro ± 120 m). Il margine somma l'errore che i modelli hanno avuto sulle stazioni nelle ultime ore (meno dove il limite è appena stato misurato dalle stazioni) e il disaccordo tra i modelli, che cresce andando avanti nel tempo.</div>
+        <div class="nota" id="nota-aff">Senza colore: affidabilità alta (entro ± 120 m). Il margine viene dal calcolo stesso: cresce lontano dalle stazioni, nelle valli strette, con la colonna vicina a 0 °C e andando avanti nel tempo; è tarato con gli errori delle previsioni passate. Circa due volte su tre il limite vero sta dentro il margine.</div>
       </div>
       <label><input type="checkbox" id="chk-prec"> <span id="txt-prec">precipitazione oraria (miscela)</span></label>
       <div id="blocco-fen">
         <label><input type="checkbox" id="chk-fen" checked> gelicidio, granuli e lame calde</label>
         <div class="modelli-col" id="leg-fen"></div>
-        <div class="nota" id="nota-fen">Dal profilo verticale dei modelli, corretto a tutte le quote con le stazioni: le lame calde che le stazioni in quota non confermano vengono ridotte o tolte, i laghi d'aria fredda dei fondovalle aggiunti. La correzione si attenua nelle ore successive. Solo dove precipita.</div>
+        <div class="nota" id="nota-fen">Dallo stesso profilo verticale del limite: modelli, aria di valle e stazioni a tutte le quote. Solo dove precipita.</div>
       </div>
       <div id="blocco-vento">
         <label><input type="checkbox" id="chk-ventoneve"> effetto del vento sulla neve fresca</label>
@@ -119,10 +119,16 @@
       <div class="modelli-col" id="leg-modelli"></div>
     </div>
 
+    <div class="blocco" id="blocco-imparato">
+      <h2>Quanto ci azzecca</h2>
+      <table class="ver" id="azzecca"></table>
+      <div class="nota" id="imparato"></div>
+    </div>
+
     <div class="blocco">
-      <h2>Verifica sulle stazioni di libera atmosfera</h2>
-      <div class="nota" id="ver-nota"></div>
+      <h2>I modelli</h2>
       <table class="ver" id="ver"></table>
+      <div class="nota" id="ver-nota"></div>
     </div>
 
     <div class="blocco">
@@ -174,7 +180,7 @@
     $("txt-prec").textContent = "precipitazione oraria (" + BASE.nome + ")";
     $("txt-loc").textContent = "Limite (" + BASE.nome + " corretto)";
   }
-  [["misto", RUC ? BASE.nome + " corretto con stazioni e omotermia (consigliato)" : "Miscela dei modelli pesata con le stazioni, con omotermia (consigliata)"],
+  [["misto", RUC ? BASE.nome + " corretto con stazioni e omotermia (consigliato)" : "Miscela corretta con stazioni e aria di valle (consigliata)"],
    ["migliore", "Modello che sbaglia meno in ogni zona"]].concat(
     D.modelli.map(function (m) { return [m.id, m.nome + (m.sfidante ? " – sfidante" : "") + " (corsa " + m.corsa_testo + ")"]; })).forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
@@ -188,16 +194,37 @@
   // verifica
   var V = D.verifica || {};
   $("ver-nota").textContent = V.nota || "";
-  $("ver").innerHTML = "<tr><th>modello</th><th>T: errore medio</th><th>tipico</th><th>giorni</th><th>limite</th><th>peso</th></tr>" +
+  $("ver").innerHTML = "<tr><th>modello</th><th>T: errore medio</th><th>tipico</th><th>limite</th><th>peso</th></tr>" +
     D.modelli.map(function (m) {
       var v = (V.modelli || {})[m.id] || {};
       function g(x) { return x === undefined || x === null ? "–" : (x > 0 ? "+" : "") + x.toFixed(1).replace(".", ",") + " °C"; }
       return "<tr><td><span class='q' style='background:" + m.colore + "'></span> " + m.nome + (m.sfidante ? " <i>(sfidante)</i>" : "") + "</td><td>" + g(v.bias) + "</td><td>" +
         (v.rmse === undefined || v.rmse === null ? "–" : v.rmse.toFixed(1).replace(".", ",") + " °C") + "</td><td>" +
-        (v.rmse_mem === undefined || v.rmse_mem === null ? "–" : v.rmse_mem.toFixed(1).replace(".", ",") + " °C") + "</td><td>" +
         (v.rmse_lim === undefined || v.rmse_lim === null ? "–" : "± " + v.rmse_lim + " m" + (v.bias_lim ? " <span style='color:#7d7c77'>(" + (v.bias_lim > 0 ? "+" : "") + v.bias_lim + ")</span>" : "")) + "</td><td>" +
         (v.peso === undefined ? "–" : v.peso + "%") + "</td></tr>";
     }).join("");
+
+  // quanto ci azzecca: previsioni archiviate e poi confrontate con le stazioni
+  var I = D.imparato;
+  if (I) {
+    var num = function (x, u) { return x === null || x === undefined ? "–" : x + u; };
+    var RG = I.registro && I.registro.righe ? I.registro.righe : [];
+    $("azzecca").innerHTML = RG.length ? "<tr><th>previsione</th><th>errore sul limite</th><th>neve o pioggia giusta</th><th>casi</th></tr>" + RG.map(function (r) {
+      var a = r.mappa || {}, b = r.modelli || {};
+      return "<tr><td>" + r.anticipo + " prima</td><td><b>± " + num(a.limite, " m") + "</b> <span style='color:#7d7c77'>(modelli ± " + num(b.limite, " m") + ")</span></td><td><b>" + num(a.fase, "%") +
+        "</b> <span style='color:#7d7c77'>(" + num(b.fase, "%") + ")</span></td><td>" + a.n + "</td></tr>";
+    }).join("") : "";
+    var c = I.controllo || {}, testo = RG.length ? "Stazioni sotto precipitazione negli ultimi " + I.registro.giorni + " giorni; il limite e la fase si giudicano dove il bulbo umido è vicino alla soglia. " :
+      "La tabella compare dopo le prime ore con precipitazione verificate. ";
+    testo += "Eventi da cui ha imparato: " + I.eventi + ". Dopo 6 mm in 6 ore i fondovalle risultano in media " + String(I.valle_6mm).replace(".", ",").replace("-", "−") + " °C rispetto ai modelli. Soglia neve/pioggia: " +
+      String(I.soglia).replace(".", ",") + " °C di bulbo umido." + (c.tutte ? " Segnalazioni di fase indovinate: " + c.giuste + " su " + c.tutte + "." : "") + " Adesso corregge con " + I.stazioni + " stazioni.";
+    $("imparato").textContent = testo;
+    (I.segnalazioni || []).forEach(function (f) {
+      var col = f.fase === 1 ? "#1c5cab" : f.fase === 0 ? "#137122" : "#3b8f8a";
+      L.circleMarker([f.lat, f.lon], {radius: 8, color: "#1d1c1a", weight: 2, fillColor: col, fillOpacity: 0.95}).addTo(map)
+        .bindPopup("<b>" + String(f.luogo).replace(/[<>&]/g, "") + "</b><br>segnalato: " + (f.fase === 1 ? "neve" : f.fase === 0 ? "pioggia" : "mista") + "<br>" + f.ora);
+    });
+  } else $("blocco-imparato").style.display = "none";
 
   // ora
   var slider = $("slider");
@@ -316,7 +343,7 @@
     h += "<tr><td>Quota del terreno</td><td>" + m(zt) + "</td></tr>";
     var nomeFonte = fonte === "misto" && RUC && !(v.limiti[BASE.id] === v.limiti[BASE.id])
       ? "dopo la fine del RUC: " + inUso(v) + ", con stazioni e omotermia"
-      : fonte === "misto" && !RUC ? "miscela: " + inUso(v) + "; con stazioni e omotermia"
+      : fonte === "misto" && !RUC ? "miscela: " + inUso(v) + "; con stazioni e aria di valle"
       : sel.options[sel.selectedIndex].text.split(" (")[0];
     h += "<tr><td><b>Limite neve</b> (" + nomeFonte + ")</td><td><b>" + m(Lf) + "</b></td></tr>";
     var ff = neve.fascia() ? neve.fasciaPunto(punto.lat, punto.lng) : null;
@@ -325,8 +352,12 @@
       h += "<tr><td colspan=2>" + (mista ? "fascia mista (neve bagnata o mista a pioggia): " + (dz >= 0 ? "terreno " + m(dz) + " sopra il limite" : "terreno " + m(-dz) + " sotto il limite")
         : dz >= 0 ? "neve al suolo: terreno " + m(dz) + " sopra il limite" : "pioggia al suolo: limite " + m(-dz) + " sopra il terreno") + "</td></tr>";
     }
-    if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;di cui omotermia</td><td>−" + m(v.omo) + "</td></tr>";
-    if (fonte === "misto" && v.ritocco === v.ritocco && Math.abs(v.ritocco) >= 20) h += "<tr><td>&nbsp;&nbsp;di cui ritocco con le stazioni vicine</td><td>" + (v.ritocco > 0 ? "+" : "−") + m(Math.abs(v.ritocco)) + "</td></tr>";
+    if (fonte === "misto" && zt === zt) {
+      var pn = neve.probabilitaNeve(zt, Lf, v.incertezza);
+      if (pn === pn) h += "<tr><td><b>Probabilità di neve qui</b></td><td><b>" + Math.round(100 * pn) + "%</b></td></tr>";
+    }
+    if (fonte === "misto" && v.omo === v.omo && v.omo >= 20) h += "<tr><td>&nbsp;&nbsp;aria fredda di valle (omotermia, cuscino)</td><td>−" + m(v.omo) + "</td></tr>";
+    if (fonte === "misto" && v.ritocco === v.ritocco && Math.abs(v.ritocco) >= 20) h += "<tr><td>&nbsp;&nbsp;correzione con le stazioni</td><td>" + (v.ritocco > 0 ? "+" : "−") + m(Math.abs(v.ritocco)) + "</td></tr>";
     if (ff && Lf === Lf) h += "<tr><td>&nbsp;&nbsp;fascia mista</td><td>" + m(Lf - ff[1]) + " – " + m(Lf + ff[0]) + "</td></tr>";
     var at = fonte === "misto" ? neve.attecchimento(punto.lat, punto.lng) : null;
     if (at && at.P >= 0.1) h += "<tr><td>&nbsp;&nbsp;imbianca da circa" + (Math.abs(at.dS) >= 15 ? (at.dS > 0 ? " (versante al sole)" : " (versante in ombra)") : "") + "</td><td>" + m(at.quota) + "</td></tr>";

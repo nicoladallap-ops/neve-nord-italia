@@ -662,9 +662,21 @@
         out.quotaDEM = dati.quotaDEM(lat, lon);
         return out;
       },
+      probabilitaNeve: probabilitaNeve,
       quotaTerreno: quotaTerreno,
       classeAffidabilita: function (u) { return u <= dati.soglie.alta ? "alta" : u <= dati.soglie.media ? "media" : "bassa"; }
     };
+    // probabilita' (0-1) che a quella quota la precipitazione sia neve: quanto il punto sta sopra o sotto il
+    // limite, rispetto al margine di errore (distribuzione normale)
+    function normale(x) {
+      var t = 1 / (1 + 0.2316419 * Math.abs(x)), d = 0.39894228 * Math.exp(-x * x / 2);
+      var p = d * t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+      return x > 0 ? 1 - p : p;
+    }
+    function probabilitaNeve(quota, limite, margine) {
+      if (!(quota === quota && limite === limite && margine === margine)) return NaN;
+      return normale((quota - limite) / Math.max(margine, 40));
+    }
     // ---------------------------------------------------------------- cursore: quota del punto e limite
     // pendenza ed esposizione del versante sotto il punto (dal tassello del terreno gia' caricato)
     function pendioEsposizione(lat, lon) {
@@ -729,9 +741,9 @@
       var h = "quota <b>" + mm(z) + "</b> · limite neve <b>" + mm(Lm) + "</b>";
       if (stato.fonte === "misto") {
         var o = dati.campo(dati.omo, stato.ora, gg[0], gg[1], 10);
-        if (o === o && o >= 20) h += " <span class='n'>(omotermia −" + mm(o) + ")</span>";
+        if (o === o && o >= 20) h += " <span class='n'>(aria di valle −" + mm(o) + ")</span>";
         var rt = dati.rit ? dati.campo(dati.rit, stato.ora, gg[0], gg[1], 10) - 1270 : NaN;
-        if (rt === rt && Math.abs(rt) >= 20) h += " <span class='n'>(stazioni vicine " + (rt > 0 ? "+" : "−") + mm(Math.abs(rt)) + ")</span>";
+        if (rt === rt && Math.abs(rt) >= 20) h += " <span class='n'>(stazioni " + (rt > 0 ? "+" : "−") + mm(Math.abs(rt)) + ")</span>";
       }
       if (stato.fonte === "misto" && dati.incertezza) {
         var u = dati.campo(dati.incertezza, stato.ora, gg[0], gg[1], 10);
@@ -741,6 +753,7 @@
       var cosa = d >= ff[0] ? "neve" : (d > -ff[1] ? "fascia mista (neve bagnata o mista a pioggia)" : "pioggia");
       h += "<br>" + cosa + ": " + (d >= 0 ? mm(d) + " sopra il limite" : mm(-d) + " sotto il limite");
       var p = dati.campo(dati.prec, stato.ora, gg[0], gg[1], 0.1);
+      if (stato.fonte === "misto" && dati.incertezza && u === u) h += " <span class='n'>· probabilità di neve " + Math.round(100 * probabilitaNeve(z, Lm, u)) + "%</span>";
       h += p === p && p >= 0.1 ? " <span class='n'>· " + p.toFixed(1).replace(".", ",") + " mm/h</span>" : " <span class='n'>· non precipita</span>";
       if (p === p && p >= 0.1 && stato.vista !== "cm") {
         var at = attecchimento(ll.lat, ll.lng);
@@ -781,5 +794,5 @@
     return api;
   }
 
-  global.NeveNordItalia = {crea: crea, versione: "1.8"};
+  global.NeveNordItalia = {crea: crea, versione: "2.0"};
 })(window);
