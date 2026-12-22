@@ -2,8 +2,8 @@ name: Aggiorna limite neve
 
 on:
   schedule:
-    - cron: "5 2-23/3 * * *"   # ogni 3 ore: 00, 03, 06 ... 21 ora italiana d'inverno (in estate: "5 1-22/3 * * *")
-  workflow_dispatch:             # pulsante "Run workflow" per lanciarlo a mano
+    - cron: "17 * * * *"         # ogni ora: con precipitazione calcolo completo, altrimenti solo osservazioni (vale anche con l'ora legale)
+  workflow_dispatch:             # pulsante "Run workflow": sempre calcolo completo
 
 permissions:
   contents: write
@@ -17,10 +17,10 @@ concurrency:
 jobs:
   calcolo:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
     environment:
       name: github-pages
-      url: ${{ steps.pubblica.outputs.page_url }}
+      url: ${{ steps.pubblica.outputs.page_url || steps.pubblica2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,28 +33,39 @@ jobs:
         with:
           path: dem/dem_veneto_taa_160m.npz
           key: dem-v1
+      - name: Previsioni da verificare (memoria delle ultime 48 ore)
+        uses: actions/cache/restore@v4
+        with:
+          path: memoria
+          key: memoria-${{ github.run_id }}
+          restore-keys: memoria-
       - name: Calcolo
+        id: calcolo
         run: python aggiorna_sito.py
-      - name: Salva la memoria delle stazioni
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
-          for f in stazioni/rappresentativita.csv stazioni/anagrafica_*.csv stazioni/verifica_pluviometri.csv stazioni/verifica_modelli.csv; do
-            [ -f "$f" ] && git add "$f"
-          done
-          git add -A -- ':(glob)stazioni/osservazioni/meteo4_*.csv' || true
-          git commit -m "memoria stazioni $(date -u +%Y-%m-%dT%H:%M)" || echo "niente da salvare"
-          git push || echo "salvataggio non riuscito"
+        env:
+          FORZA: ${{ github.event_name == 'workflow_dispatch' && 'si' || 'no' }}
+      - name: Conserva le previsioni da verificare
+        if: steps.calcolo.outputs.completo == 'si'
+        uses: actions/cache/save@v4
+        with:
+          path: memoria
+          key: memoria-${{ github.run_id }}
+      - name: Salva quello che ha imparato
+        run: bash salva.sh
       - uses: actions/configure-pages@v5
+        if: steps.calcolo.outputs.completo == 'si'
       - uses: actions/upload-pages-artifact@v3
+        if: steps.calcolo.outputs.completo == 'si'
         with:
           path: sito
       - id: pubblica
+        if: steps.calcolo.outputs.completo == 'si'
         uses: actions/deploy-pages@v4
         continue-on-error: true
       - name: Attesa prima di riprovare
         if: steps.pubblica.outcome == 'failure'
         run: sleep 60
       - name: Pubblica (secondo tentativo)
+        id: pubblica2
         if: steps.pubblica.outcome == 'failure'
         uses: actions/deploy-pages@v4

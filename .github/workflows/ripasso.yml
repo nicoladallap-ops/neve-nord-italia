@@ -1,0 +1,54 @@
+name: Ripasso dei giorni scorsi
+
+# Si lancia a mano (Actions -> Ripasso dei giorni scorsi -> Run workflow): rifà le previsioni degli ultimi giorni e
+# impara dagli errori. Le corse passate restano disponibili circa 7 giorni.
+on:
+  workflow_dispatch:
+    inputs:
+      giorni:
+        description: "Quanti giorni indietro (massimo 6)"
+        default: "6"
+      ogni:
+        description: "Una previsione ogni quante ore"
+        default: "6"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aggiorna
+  cancel-in-progress: false
+
+jobs:
+  ripasso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: dem/dem_veneto_taa_160m.npz
+          key: dem-v1
+      - uses: actions/cache/restore@v4
+        with:
+          path: memoria
+          key: memoria-${{ github.run_id }}
+          restore-keys: memoria-
+      - name: Ripasso
+        run: python ripasso.py "$GIORNI" "$OGNI"
+        env:
+          GIORNI: ${{ inputs.giorni }}
+          OGNI: ${{ inputs.ogni }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: memoria
+          key: memoria-${{ github.run_id }}
+      - name: Salva quello che ha imparato
+        if: always()
+        run: bash salva.sh
