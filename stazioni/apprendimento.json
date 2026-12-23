@@ -4,7 +4,7 @@
  "ultimo_evento": "2026-12-22T13:00Z",
  "ore_umide": 23,
  "ultima_lettura": "2026-12-22T13:00Z",
- "verificato_fino": "2026-12-23T13:00Z",
+ "verificato_fino": "2026-12-23T14:00Z",
  "nato": "2026-12-22T13:00Z",
  "ripassato_fino": null,
  "valle": {
@@ -820,6 +820,11 @@
     -1.36,
     1,
     0.3
+   ],
+   [
+    1.12,
+    0,
+    0.3
    ]
   ],
   "controllo": {
@@ -953,6 +958,9 @@
    "HS|Meteotrentino|T0104|20261222T17",
    "HS|Meteotrentino|T0104|20261223T04",
    "HS|Meteotrentino|T0104|20261223T07",
+   "HS|Meteotrentino|T0104|20261223T11",
+   "HS|Meteotrentino|T0104|20261223T12",
+   "HS|Meteotrentino|T0104|20261223T13",
    "HS|Meteotrentino|T0373|20261222T17",
    "HS|Meteotrentino|T0373|20261222T18",
    "HS|Meteotrentino|T0373|20261223T07",
@@ -960,6 +968,7 @@
    "HS|Meteotrentino|T0413|20261222T13",
    "HS|Meteotrentino|T0413|20261222T16",
    "HS|Meteotrentino|T0413|20261222T17",
+   "HS|Meteotrentino|T0413|20261223T12",
    "HS|Meteotrentino|T0433|20261223T00",
    "HS|Meteotrentino|T0433|20261223T03",
    "HS|Meteotrentino|T0433|20261223T04",
