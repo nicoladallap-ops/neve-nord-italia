@@ -4,7 +4,7 @@
  "ultimo_evento": "2026-12-22T13:00Z",
  "ore_umide": 23,
  "ultima_lettura": "2026-12-22T13:00Z",
- "verificato_fino": "2026-12-23T20:00Z",
+ "verificato_fino": "2026-12-23T21:00Z",
  "nato": "2026-12-22T13:00Z",
  "ripassato_fino": null,
  "valle": {
@@ -954,6 +954,7 @@
    "HS|Alto Adige|91180SF|20261218T17",
    "HS|Meteotrentino|T0066|20261222T17",
    "HS|Meteotrentino|T0103|20261223T20",
+   "HS|Meteotrentino|T0103|20261223T21",
    "HS|Meteotrentino|T0104|20261222T15",
    "HS|Meteotrentino|T0104|20261222T16",
    "HS|Meteotrentino|T0104|20261222T17",
@@ -982,7 +983,8 @@
    "HS|Meteotrentino|T0450|20261222T19",
    "HS|Meteotrentino|T0450|20261222T20",
    "HS|Meteotrentino|T0450|20261223T03",
-   "HS|Meteotrentino|T0450|20261223T08"
+   "HS|Meteotrentino|T0450|20261223T08",
+   "HS|Meteotrentino|T0450|20261223T21"
   ]
  }
 }
